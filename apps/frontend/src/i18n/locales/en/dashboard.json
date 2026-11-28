@@ -114,5 +114,5 @@
     "empty": "No accounts to display in this portfolio."
   },
   "default_price_estimate_badge": "Uses default price",
-  "default_price_estimate_notice": "Includes valuations using an asset's default unit price because no historical quote was available; returns may reflect the shift between assumed and observed prices."
+  "default_price_estimate_notice": "Includes valuations or cost basis using an asset's default unit price because no historical quote or recorded cost basis was available; returns may reflect assumed prices."
 }

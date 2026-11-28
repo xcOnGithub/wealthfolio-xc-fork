@@ -1109,6 +1109,7 @@ fn create_total_valuation(
             BasisStatus::Complete
         },
         uses_default_unit_price: false,
+        uses_default_unit_price_basis: false,
         calculated_at: Utc::now(),
     }
 }
@@ -1144,6 +1145,7 @@ fn create_account_valuation(
         value_status: ValuationStatus::Complete,
         basis_status: BasisStatus::NotApplicable,
         uses_default_unit_price: false,
+        uses_default_unit_price_basis: false,
         calculated_at: Utc::now(),
     }
 }

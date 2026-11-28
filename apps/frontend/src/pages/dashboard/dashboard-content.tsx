@@ -24,7 +24,7 @@ import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import { SpendingDatePicker } from "@/features/spending/components/spending-date-picker";
 import { PeriodNavigation } from "@/features/spending/components/period-navigation";
 import { Skeleton } from "@wealthfolio/ui/components/ui/skeleton";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@wealthfolio/ui/components/ui/tooltip";
+import { Popover, PopoverContent, PopoverTrigger } from "@wealthfolio/ui/components/ui/popover";
 import { format } from "date-fns";
 import { useMemo } from "react";
 import { HealthStatusIndicator } from "@/components/health-status-icon";
@@ -282,8 +282,8 @@ export function DashboardContent({
               </span>
             )}
             {!isPortfolioPerformanceLoading && hasDefaultUnitPriceEstimate && (
-              <Tooltip>
-                <TooltipTrigger
+              <Popover>
+                <PopoverTrigger
                   render={
                     <button
                       type="button"
@@ -296,10 +296,10 @@ export function DashboardContent({
                     </button>
                   }
                 />
-                <TooltipContent className="max-w-xs text-xs">
+                <PopoverContent align="start" className="w-72 max-w-xs p-3 text-xs">
                   {t("dashboard:default_price_estimate_notice")}
-                </TooltipContent>
-              </Tooltip>
+                </PopoverContent>
+              </Popover>
             )}
           </div>
         </div>

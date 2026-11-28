@@ -27,3 +27,6 @@ END;
 
 ALTER TABLE daily_account_valuation
 DROP COLUMN uses_default_unit_price;
+
+ALTER TABLE daily_account_valuation
+DROP COLUMN uses_default_unit_price_basis;

@@ -114,5 +114,5 @@
     "empty": "In diesem Portfolio gibt es keine Konten zum Anzeigen."
   },
   "default_price_estimate_badge": "Verwendet Standardpreis",
-  "default_price_estimate_notice": "Enthält Bewertungen mit dem Standard-Stückpreis eines Vermögenswerts, da kein historischer Kurs verfügbar war; Renditen können den Übergang zwischen angenommenen und beobachteten Preisen widerspiegeln."
+  "default_price_estimate_notice": "Enthält Bewertungen oder Einstandskosten mit dem Standard-Stückpreis eines Vermögenswerts, da kein historischer Kurs oder erfasster Einstandswert verfügbar war; Renditen können angenommene Preise widerspiegeln."
 }

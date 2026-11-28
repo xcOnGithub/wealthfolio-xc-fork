@@ -2315,7 +2315,7 @@ fn reference(harness: &Harness, facts: &ScenarioFacts) -> Reference {
                     && !snapshot_date_requires_remediation(s.snapshot_date, facts.as_of)
             })
         {
-            observed.push(facts::raw_observed_snapshot(snapshot));
+            observed.push(facts::raw_observed_snapshot(snapshot, false));
         }
     }
     let loaded = facts::LoadedFacts {
@@ -3219,6 +3219,7 @@ quotes:
     assert!(rows[0].uses_default_unit_price);
     assert!(!rows[1].uses_default_unit_price);
     assert!(!rows[2].uses_default_unit_price);
+    assert!(rows.iter().all(|r| r.uses_default_unit_price_basis));
 
     let perf_service = PerformanceService::new(
         h.base_currency.clone(),
@@ -3279,6 +3280,89 @@ quotes:
         .iter()
         .any(|r| r.contains("default unit price")));
     assert!(!quoted
+        .summary
+        .reasons
+        .iter()
+        .any(|r| r.contains("default unit price")));
+
+    // All-time return on a holdings account with real quotes on EVERY day ($1.01, $1.02)
+    // and unknown recorded basis inferred from $1 defaultUnitPrice must still emit the
+    // default-unit-price warning because the $2 / 2% gain depends on inferred cost basis.
+    let basis_only_yaml = r#"
+id: DEFAULT-PRICE-INFERRED-BASIS-ALL-TIME
+title: real quotes every day + inferred $1 basis flags all-time return
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-01-03 }
+accounts:
+  - { id: acc-basis, currency: USD, tracking_mode: HOLDINGS }
+assets:
+  - { id: mmf2, quote_ccy: USD, kind: INVESTMENT, instrument_type: EQUITY, quote_mode: MANUAL }
+quotes:
+  - { asset: mmf2, day: 2025-01-02, close: 1.01, currency: USD, source: YAHOO }
+  - { asset: mmf2, day: 2025-01-03, close: 1.02, currency: USD, source: YAHOO }
+"#;
+    let basis_scenario: Scenario = serde_yaml::from_str(basis_only_yaml).unwrap();
+    let mut basis_facts = basis_scenario.facts();
+    basis_facts.assets[0].metadata = Some(serde_json::json!({ "defaultUnitPrice": "1" }));
+    let mut basis_pos = Position::new(
+        "acc-basis".into(),
+        "mmf2".into(),
+        "USD".into(),
+        day1.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+    );
+    basis_pos.quantity = dec!(100);
+    basis_pos.cost_basis_status = Some(BasisStatus::Unknown);
+    basis_facts.observed_snapshots.push(AccountStateSnapshot {
+        id: AccountStateSnapshot::stable_id("acc-basis", day1),
+        account_id: "acc-basis".into(),
+        snapshot_date: day1,
+        currency: "USD".into(),
+        base_currency: Some("USD".into()),
+        positions: HashMap::from([("mmf2".into(), basis_pos)]),
+        source: SnapshotSource::ManualEntry,
+        ..Default::default()
+    });
+    let bh = harness(basis_facts).await;
+    bh.coordinator
+        .run_job(request(), &SilentObserver)
+        .await
+        .unwrap();
+    let basis_rows = bh.rows("acc-basis");
+    assert_eq!(basis_rows.len(), 2);
+    assert!(basis_rows.iter().all(|r| !r.uses_default_unit_price));
+    assert!(basis_rows.iter().all(|r| r.uses_default_unit_price_basis));
+    let basis_perf = PerformanceService::new(
+        bh.base_currency.clone(),
+        bh.timezone.clone(),
+        bh.sources.clone(),
+        bh.valuation_repo.clone(),
+        bh.lot_repo.clone(),
+    );
+    let basis_tracking = HashMap::from([(
+        "acc-basis".to_string(),
+        crate::accounts::TrackingMode::Holdings,
+    )]);
+    let basis_types = HashMap::from([("acc-basis".to_string(), "SECURITIES".to_string())]);
+    let all_time = basis_perf
+        .calculate_performance_summary_for_accounts(
+            "acc-basis",
+            &["acc-basis".to_string()],
+            "USD",
+            &basis_tracking,
+            &basis_types,
+            None,
+            Some(day2),
+            PerformanceSummaryProfile::Dashboard,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_time.summary.amount, Some(dec!(2)));
+    assert_eq!(all_time.summary.percent, Some(dec!(0.02)));
+    assert!(all_time
+        .data_quality
+        .warnings
+        .iter()
+        .any(|r| r.contains("default unit price")));
+    assert!(all_time
         .summary
         .reasons
         .iter()

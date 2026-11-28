@@ -279,6 +279,7 @@ impl ValuationRepositoryTrait for ValuationRepository {
                     net_contribution_base, external_inflow_base, external_outflow_base, \
                     external_flow_source, performance_eligible_value_base, value_status, \
                     basis_status, calculated_at, uses_default_unit_price, \
+                    uses_default_unit_price_basis, \
                     ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY valuation_date DESC) as rn \
                 FROM {} \
                 WHERE account_id IN ({}) \
@@ -290,7 +291,8 @@ impl ValuationRepositoryTrait for ValuationRepository {
                 investment_market_value_base, total_value_base, cost_basis_base, \
                 net_contribution_base, external_inflow_base, external_outflow_base, \
                 external_flow_source, performance_eligible_value_base, value_status, \
-                basis_status, calculated_at, uses_default_unit_price \
+                basis_status, calculated_at, uses_default_unit_price, \
+                uses_default_unit_price_basis \
             FROM RankedValuations \
             WHERE rn = 1",
             "daily_account_valuation", // Use direct table name string
@@ -458,6 +460,7 @@ mod tests {
             value_status: ValuationStatus::Complete,
             basis_status: BasisStatus::Complete,
             uses_default_unit_price: false,
+            uses_default_unit_price_basis: false,
             calculated_at: Utc::now(),
         }
     }
@@ -630,10 +633,13 @@ mod tests {
         let repository = ValuationRepository::new(pool, writer);
         let mut day1 = valuation("acct-default", 1, 0, 100);
         day1.uses_default_unit_price = true;
+        day1.uses_default_unit_price_basis = true;
         let mut day2 = valuation("acct-default", 2, 0, 102);
         day2.uses_default_unit_price = false;
+        day2.uses_default_unit_price_basis = true;
         let mut other_day = valuation("acct-fallback-latest", 2, 0, 50);
         other_day.uses_default_unit_price = true;
+        other_day.uses_default_unit_price_basis = false;
 
         repository
             .replace_valuations_for_account("acct-default", None, &[day1, day2])
@@ -649,7 +655,9 @@ mod tests {
             .unwrap();
         assert_eq!(history.len(), 2);
         assert!(history[0].uses_default_unit_price);
+        assert!(history[0].uses_default_unit_price_basis);
         assert!(!history[1].uses_default_unit_price);
+        assert!(history[1].uses_default_unit_price_basis);
 
         let latest = repository
             .get_latest_valuations(&[
@@ -659,6 +667,8 @@ mod tests {
             .unwrap();
         assert_eq!(latest.len(), 2);
         assert!(!latest[0].uses_default_unit_price);
+        assert!(latest[0].uses_default_unit_price_basis);
         assert!(latest[1].uses_default_unit_price);
+        assert!(!latest[1].uses_default_unit_price_basis);
     }
 }

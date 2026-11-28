@@ -37,3 +37,6 @@ END;
 -- performance reads flag returns that depend on assumed fallback prices.
 ALTER TABLE daily_account_valuation
 ADD COLUMN uses_default_unit_price BOOLEAN NOT NULL DEFAULT 0;
+
+ALTER TABLE daily_account_valuation
+ADD COLUMN uses_default_unit_price_basis BOOLEAN NOT NULL DEFAULT 0;

@@ -119,5 +119,5 @@
     "empty": "Aucun compte à afficher dans ce portefeuille."
   },
   "default_price_estimate_badge": "Utilise un prix par défaut",
-  "default_price_estimate_notice": "Inclut des valorisations utilisant le prix unitaire par défaut d’un actif faute de cours historique ; les rendements peuvent refléter le passage entre prix supposés et observés."
+  "default_price_estimate_notice": "Inclut des valorisations ou un prix de revient utilisant le prix unitaire par défaut d’un actif faute de cours historique ou de coût enregistré ; les rendements peuvent refléter des prix supposés."
 }

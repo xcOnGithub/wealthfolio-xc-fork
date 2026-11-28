@@ -389,6 +389,7 @@ impl Scenario {
                             .map(|(_, amount)| amount.0)
                             .sum(),
                         cash_total_base_currency: Decimal::ZERO,
+                        uses_default_unit_price_basis: false,
                         positions,
                         cash: s.cash.iter().map(|(c, a)| (c.clone(), a.0)).collect(),
                     }

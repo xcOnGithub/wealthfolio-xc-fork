@@ -392,7 +392,8 @@ describe("DashboardContent", () => {
     expect(screen.queryByTestId("dashboard-default-price-estimate")).not.toBeInTheDocument();
   });
 
-  it("surfaces an estimate indicator beside dashboard returns when valuations used a default unit price", () => {
+  it("surfaces a tap-activated estimate disclosure beside dashboard returns when valuations used a default unit price", async () => {
+    const user = userEvent.setup();
     mockCurrentValuation(102);
     mockUseHoldings.mockReturnValue({
       holdings: [],
@@ -423,7 +424,7 @@ describe("DashboardContent", () => {
           basisStatus: "complete",
           quality: "partial",
           reasons: [
-            "Some valuation rows used an asset's default unit price because no historical quote was available; returns may reflect the transition between assumed and observed prices.",
+            "Some valuation rows or cost basis values used an asset's default unit price because no historical quote or recorded cost basis was available; returns may reflect assumed prices.",
           ],
         },
         attribution: {
@@ -448,7 +449,7 @@ describe("DashboardContent", () => {
         dataQuality: {
           status: "partial",
           warnings: [
-            "Some valuation rows used an asset's default unit price because no historical quote was available; returns may reflect the transition between assumed and observed prices.",
+            "Some valuation rows or cost basis values used an asset's default unit price because no historical quote or recorded cost basis was available; returns may reflect assumed prices.",
           ],
           notApplicableReasons: [],
         },
@@ -462,7 +463,10 @@ describe("DashboardContent", () => {
     expect(screen.getByText("gain-percent:0.02")).toBeInTheDocument();
     const indicator = screen.getByTestId("dashboard-default-price-estimate");
     expect(indicator).toBeInTheDocument();
-    expect(indicator).toHaveAccessibleName(/default unit price/i);
+    expect(screen.queryByText(/default unit price/i)).not.toBeInTheDocument();
+
+    await user.click(indicator);
+    expect(await screen.findByText(/default unit price/i)).toBeVisible();
   });
 
   it("uses scoped current valuation for the dashboard headline", () => {

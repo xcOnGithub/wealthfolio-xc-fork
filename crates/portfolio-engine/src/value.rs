@@ -65,6 +65,7 @@ struct ValuationKeyframe {
     cash: BTreeMap<Currency, Decimal>,
     net_contribution: Decimal,
     net_contribution_base: Decimal,
+    uses_default_unit_price_basis: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +352,7 @@ pub fn aggregate_scope(
                 value_status: ValueStatus::Complete,
                 basis_status: BasisStatus::NotApplicable,
                 uses_default_unit_price: false,
+                uses_default_unit_price_basis: false,
                 flow: DailyFlow::default(),
             });
             entry.cash_balance += day.cash_balance_base;
@@ -372,6 +374,7 @@ pub fn aggregate_scope(
             entry.value_status = entry.value_status.combine(day.value_status);
             entry.basis_status = entry.basis_status.combine(day.basis_status);
             entry.uses_default_unit_price |= day.uses_default_unit_price;
+            entry.uses_default_unit_price_basis |= day.uses_default_unit_price_basis;
         }
     }
     let mut days: Vec<DailyValuation> = by_date.into_values().collect();
@@ -573,6 +576,7 @@ fn keyframes_for(
                     cash: observed.cash.clone(),
                     net_contribution: observed.net_contribution,
                     net_contribution_base: observed.net_contribution_base,
+                    uses_default_unit_price_basis: observed.uses_default_unit_price_basis,
                 },
             );
         }
@@ -635,6 +639,7 @@ fn keyframes_for(
                     cash: frame.state.cash.clone(),
                     net_contribution: frame.state.net_contribution,
                     net_contribution_base: frame.state.net_contribution_base,
+                    uses_default_unit_price_basis: false,
                 },
             );
         }
@@ -948,6 +953,7 @@ impl<'a> Valuer<'a> {
                 value_status: ValueStatus::Unavailable,
                 basis_status,
                 uses_default_unit_price,
+                uses_default_unit_price_basis: keyframe.uses_default_unit_price_basis,
                 flow: DailyFlow::default(),
             };
         };
@@ -984,6 +990,7 @@ impl<'a> Valuer<'a> {
             value_status,
             basis_status,
             uses_default_unit_price,
+            uses_default_unit_price_basis: keyframe.uses_default_unit_price_basis,
             flow: DailyFlow::default(),
         }
     }
@@ -2169,6 +2176,7 @@ mod tests {
                 net_contribution_base: dec!(100),
                 cash_total_account_currency: Decimal::ZERO,
                 cash_total_base_currency: Decimal::ZERO,
+                uses_default_unit_price_basis: false,
             }],
         };
 
@@ -2283,6 +2291,7 @@ mod tests {
                 net_contribution_base: dec!(200),
                 cash_total_account_currency: Decimal::ZERO,
                 cash_total_base_currency: Decimal::ZERO,
+                uses_default_unit_price_basis: false,
             }],
         };
 
@@ -2473,6 +2482,7 @@ mod tests {
                 net_contribution_base: dec!(100),
                 cash_total_account_currency: Decimal::ZERO,
                 cash_total_base_currency: Decimal::ZERO,
+                uses_default_unit_price_basis: false,
                 positions: vec![RawObservedPosition {
                     asset_id: "mmf".into(),
                     currency: "USD".into(),

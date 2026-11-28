@@ -1384,6 +1384,7 @@ impl AssetService {
     ) -> Result<AssetProfileUpdatePreview> {
         let mut conflicting_asset = None;
         let effective_quote_mode = payload.quote_mode.unwrap_or(existing_asset.quote_mode);
+        let requested_quote_ccy = payload.quote_ccy.clone();
 
         // `Some(None)` clears the exchange; a blank MIC is treated as absent.
         let requested_exchange_mic: Option<Option<String>> =
@@ -1539,6 +1540,30 @@ impl AssetService {
                         .asset_repository
                         .find_by_instrument_key(&key)?
                         .filter(|asset| asset.id != existing_asset.id);
+                }
+            }
+        }
+
+        if let Some(final_quote_ccy) = payload.quote_ccy.as_deref() {
+            if payload.metadata.is_none() {
+                let mut rescaled = existing_asset.metadata.clone();
+                if super::rescale_default_unit_price_in_metadata(
+                    &mut rescaled,
+                    &existing_asset.quote_ccy,
+                    final_quote_ccy,
+                ) {
+                    payload.metadata = rescaled;
+                }
+            } else {
+                let caller_ccy = requested_quote_ccy
+                    .as_deref()
+                    .unwrap_or(existing_asset.quote_ccy.as_str());
+                if caller_ccy != final_quote_ccy {
+                    super::rescale_default_unit_price_in_metadata(
+                        &mut payload.metadata,
+                        caller_ccy,
+                        final_quote_ccy,
+                    );
                 }
             }
         }
@@ -1741,6 +1766,11 @@ impl AssetService {
                         .eq_ignore_ascii_case(normalize_currency_code(&existing_asset.quote_ccy))
             })
             .unwrap_or_else(|| existing_asset.quote_ccy.clone());
+        super::rescale_default_unit_price_in_metadata(
+            &mut updated_metadata,
+            &existing_asset.quote_ccy,
+            &resolved_quote_ccy,
+        );
 
         // Build profile update from provider data
         let mut update = UpdateAssetProfile {
@@ -7382,5 +7412,123 @@ mod tests {
         assert_eq!(output.canonical_symbol.as_deref(), Some("MAIL"));
         assert_eq!(output.exchange_mic.as_deref(), Some("MISX"));
         assert_eq!(output.provider_id.as_deref(), Some("MOEX"));
+    }
+
+    #[tokio::test]
+    async fn enrichment_and_profile_unit_changes_preserve_default_unit_price_denomination() {
+        let repo = Arc::new(TestAssetRepository::with_assets(vec![Asset {
+            id: "lon-1".to_string(),
+            name: Some("UK Cash ETF".to_string()),
+            instrument_symbol: Some("CSH2".to_string()),
+            instrument_exchange_mic: Some("XLON".to_string()),
+            instrument_type: Some(InstrumentType::Equity),
+            quote_mode: QuoteMode::Market,
+            quote_ccy: "GBP".to_string(),
+            metadata: Some(serde_json::json!({ "defaultUnitPrice": 1 })),
+            ..test_market_asset()
+        }]));
+        let quotes = TestQuoteService::default();
+        quotes.profiles.lock().unwrap().insert(
+            "CSH2".to_string(),
+            ProviderProfile {
+                symbol: "CSH2".to_string(),
+                currency: String::new(),
+                data_source: "YAHOO".to_string(),
+                ..Default::default()
+            },
+        );
+        let service = AssetService::new(repo.clone(), Arc::new(quotes)).unwrap();
+
+        // Provider enrichment fixes XLON quote unit GBP -> GBp and must rescale £1 -> 100p.
+        service.enrich_asset_profile("lon-1").await.unwrap();
+        let enriched = repo.get_by_id("lon-1").unwrap();
+        assert_eq!(enriched.quote_ccy, "GBp");
+        assert_eq!(
+            enriched.default_unit_price(),
+            Some(rust_decimal::Decimal::from(100))
+        );
+
+        let base_update =
+            |quote_mode: Option<QuoteMode>,
+             quote_ccy: Option<String>,
+             instrument_exchange_mic: Option<Option<String>>,
+             metadata: Option<serde_json::Value>| UpdateAssetProfile {
+                display_code: None,
+                name: None,
+                notes: String::new(),
+                kind: None,
+                quote_mode,
+                quote_ccy,
+                instrument_type: None,
+                instrument_symbol: None,
+                instrument_exchange_mic,
+                provider_config: None,
+                metadata,
+            };
+
+        // Partial API update changing quote_ccy (GBp -> GBP) without metadata rescales 100p -> £1.
+        let manual_updated = service
+            .update_asset_profile(
+                "lon-1",
+                base_update(Some(QuoteMode::Manual), Some("GBP".to_string()), None, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manual_updated.quote_ccy, "GBP");
+        assert_eq!(
+            manual_updated.default_unit_price(),
+            Some(rust_decimal::Decimal::from(1))
+        );
+
+        // Explicit caller update supplying both quote_ccy and metadata is NOT double-converted.
+        let explicit_updated = service
+            .update_asset_profile(
+                "lon-1",
+                base_update(
+                    Some(QuoteMode::Manual),
+                    Some("GBp".to_string()),
+                    None,
+                    Some(serde_json::json!({ "defaultUnitPrice": 100 })),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit_updated.quote_ccy, "GBp");
+        assert_eq!(
+            explicit_updated.default_unit_price(),
+            Some(rust_decimal::Decimal::from(100))
+        );
+
+        // Switching a MARKET asset's exchange to XLON canonicalizes GBP -> GBp and rescales £1 -> 100p.
+        let repo2 = Arc::new(TestAssetRepository::with_assets(vec![Asset {
+            id: "lon-2".to_string(),
+            name: Some("UK Cash ETF 2".to_string()),
+            instrument_symbol: Some("CSH2".to_string()),
+            instrument_exchange_mic: None,
+            instrument_type: Some(InstrumentType::Equity),
+            quote_mode: QuoteMode::Market,
+            quote_ccy: "GBP".to_string(),
+            metadata: Some(serde_json::json!({ "defaultUnitPrice": 1 })),
+            ..test_market_asset()
+        }]));
+        let service2 =
+            AssetService::new(repo2.clone(), Arc::new(TestQuoteService::default())).unwrap();
+        let mic_updated = service2
+            .update_asset_profile(
+                "lon-2",
+                base_update(
+                    None,
+                    None,
+                    Some(Some("XLON".to_string())),
+                    Some(serde_json::json!({ "defaultUnitPrice": 1 })),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mic_updated.quote_ccy, "GBp");
+        assert_eq!(
+            mic_updated.default_unit_price(),
+            Some(rust_decimal::Decimal::from(100))
+        );
     }
 }

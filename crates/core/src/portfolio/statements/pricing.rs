@@ -118,6 +118,7 @@ pub fn price_statement(
                 net_contribution_base: Decimal::ZERO,
                 cash_total_account_currency: cash,
                 cash_total_base_currency: cash,
+                uses_default_unit_price_basis: false,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;

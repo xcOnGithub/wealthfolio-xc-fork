@@ -81,6 +81,7 @@ pub fn stored_series(rows: &[DailyAccountValuation]) -> BTreeMap<AccountId, Valu
             value_status: value_status(row.value_status),
             basis_status: basis_status(row.basis_status),
             uses_default_unit_price: row.uses_default_unit_price,
+            uses_default_unit_price_basis: row.uses_default_unit_price_basis,
             flow: DailyFlow {
                 inflow_base: row.external_inflow_base,
                 outflow_base: row.external_outflow_base,

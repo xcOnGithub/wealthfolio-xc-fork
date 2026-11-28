@@ -134,6 +134,8 @@ pub struct RawObservedSnapshot {
     pub cash_total_account_currency: Decimal,
     #[serde(with = "crate::model::decimal_serde")]
     pub cash_total_base_currency: Decimal,
+    #[serde(default)]
+    pub uses_default_unit_price_basis: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -202,6 +202,7 @@ pub fn normalize(raw: RawFacts) -> Result<Normalized, EngineError> {
             net_contribution_base: snapshot.net_contribution_base,
             cash_total_account_currency: snapshot.cash_total_account_currency,
             cash_total_base_currency: snapshot.cash_total_base_currency,
+            uses_default_unit_price_basis: snapshot.uses_default_unit_price_basis,
         });
     }
     observed_snapshots.sort_by(|a, b| a.account.cmp(&b.account).then_with(|| a.date.cmp(&b.date)));

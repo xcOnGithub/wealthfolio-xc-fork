@@ -160,6 +160,7 @@ fn stale_daily_valuation(account_id: &str) -> DailyAccountValuation {
         value_status: ValuationStatus::Complete,
         basis_status: BasisStatus::Complete,
         uses_default_unit_price: false,
+        uses_default_unit_price_basis: false,
         calculated_at: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
     }
 }

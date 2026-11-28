@@ -46,7 +46,8 @@ pub use asset_resolution::{AssetResolutionInput, AssetResolutionOutput};
 pub use assets_model::{
     build_asset_metadata, build_option_metadata, canonicalize_market_identity,
     contract_multiplier_from_asset_metadata, default_unit_price_from_asset_metadata,
-    instrument_default_multiplier, normalize_quote_ccy_code, resolve_import_quote_ccy_precedence,
+    instrument_default_multiplier, normalize_quote_ccy_code,
+    rescale_default_unit_price_in_metadata, resolve_import_quote_ccy_precedence,
     resolve_quote_ccy_precedence, Asset, AssetKind, AssetMetadata, AssetProfile,
     AssetProfileUpdatePreview, AssetSpec, BondSpec, Country, EnsureAssetsResult, InstrumentId,
     InstrumentType, NewAsset, OptionSpec, ProviderProfile, QuoteCcyResolutionSource, QuoteMode,

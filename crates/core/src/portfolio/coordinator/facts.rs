@@ -177,7 +177,7 @@ impl FactSources {
             .filter(|a| closure.contains(&a.id) && a.tracking_mode == TrackingMode::Holdings)
         {
             if let Some(first) = self.first_observed_snapshot(&account.id, as_of)? {
-                observed_snapshots.push(raw_observed_snapshot(&first));
+                observed_snapshots.push(raw_observed_snapshot(&first, false));
             }
         }
 
@@ -341,6 +341,7 @@ pub(super) fn raw_fx_rate(r: &crate::fx::ExchangeRate) -> RawFxRate {
 /// which differs per load.
 pub(super) fn raw_observed_snapshot(
     snapshot: &crate::portfolio::snapshot::AccountStateSnapshot,
+    uses_default_unit_price_basis: bool,
 ) -> RawObservedSnapshot {
     let mut positions: Vec<RawObservedPosition> = snapshot
         .positions
@@ -386,6 +387,7 @@ pub(super) fn raw_observed_snapshot(
         net_contribution_base: snapshot.net_contribution_base,
         cash_total_account_currency: snapshot.cash_total_account_currency,
         cash_total_base_currency: snapshot.cash_total_base_currency,
+        uses_default_unit_price_basis,
     }
 }
 
@@ -749,14 +751,15 @@ pub fn load(
             }
         }
         for snap in &mut snaps {
-            crate::portfolio::snapshot::apply_default_unit_price_basis_to_snapshot_with_splits(
-                snap,
-                &assets_by_id,
-                &grouped_splits,
-                as_of,
-            );
+            let uses_default_unit_price_basis =
+                crate::portfolio::snapshot::apply_default_unit_price_basis_to_snapshot_with_splits(
+                    snap,
+                    &assets_by_id,
+                    &grouped_splits,
+                    as_of,
+                );
+            observed_snapshots.push(raw_observed_snapshot(snap, uses_default_unit_price_basis));
         }
-        observed_snapshots.extend(snaps.iter().map(raw_observed_snapshot));
     }
 
     let fx_rows = deps.fx_rates.get_historical_exchange_rates()?;
@@ -840,7 +843,7 @@ mod plaid_basis_tests {
             };
             let snapshot: AccountStateSnapshot =
                 serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
-            let raw = raw_observed_snapshot(&snapshot);
+            let raw = raw_observed_snapshot(&snapshot, false);
             assert_eq!(
                 raw.positions[0].cost_basis_status.map(|s| format!("{s:?}")),
                 status.map(|s| format!("{s:?}"))

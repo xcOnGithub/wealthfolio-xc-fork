@@ -662,7 +662,9 @@ fn performance_core(
     };
 
     let mut warnings = flow_quality_warnings(&flows);
-    if history.iter().any(|day| day.uses_default_unit_price) {
+    if history.iter().any(|day| day.uses_default_unit_price)
+        || (holdings && start_opt.is_none() && end_point.uses_default_unit_price_basis)
+    {
         warnings.push(QualityNote::DefaultUnitPriceFallback);
     }
     if holdings && start_opt.is_some() && has_estimated_holdings_flows(&flows) {
@@ -2469,7 +2471,9 @@ fn mixed_scope_performance(
             } else {
                 holdings_return(start_point, end_point, &flows, is_all_time)
             };
-            if history.iter().any(|day| day.uses_default_unit_price) {
+            if history.iter().any(|day| day.uses_default_unit_price)
+                || (is_all_time && end_point.uses_default_unit_price_basis)
+            {
                 warnings.push(QualityNote::DefaultUnitPriceFallback);
             }
             if !is_all_time && has_estimated_holdings_flows(&flows) {
@@ -3023,6 +3027,7 @@ mod tests {
             value_status: ValueStatus::Complete,
             basis_status: BasisStatus::default(),
             uses_default_unit_price: false,
+            uses_default_unit_price_basis: false,
             flow: DailyFlow::default(),
         }
     }
@@ -3200,6 +3205,73 @@ mod tests {
         assert!(!observed_only
             .data_quality
             .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+    }
+
+    #[test]
+    fn all_time_holdings_return_flags_inferred_default_unit_price_cost_basis() {
+        let mut day1 = row("2026-05-01", dec!(101));
+        day1.book_basis = dec!(100);
+        day1.book_basis_base = dec!(100);
+        day1.basis_status = BasisStatus::Complete;
+        day1.uses_default_unit_price = false;
+        day1.uses_default_unit_price_basis = true;
+
+        let mut day2 = row("2026-05-02", dec!(102));
+        day2.book_basis = dec!(100);
+        day2.book_basis_base = dec!(100);
+        day2.basis_status = BasisStatus::Complete;
+        day2.uses_default_unit_price = false;
+        day2.uses_default_unit_price_basis = true;
+
+        let currency = Currency::parse("USD").unwrap();
+
+        // All-time holdings return ($102 market value - $100 inferred basis = $2 / 2%)
+        // uses inferred cost basis, so it must carry DefaultUnitPriceFallback even
+        // though every day's market price came from real quotes.
+        let mut all_time = performance_core(
+            &[day1.clone(), day2.clone()],
+            true,
+            None,
+            Baseline::PeriodStart,
+            false,
+            MeasureProfile::Dashboard,
+            true,
+            &currency,
+        );
+        apply_dashboard_amount(&mut all_time, &[day1.clone(), day2.clone()], true);
+        assert_eq!(all_time.summary.amount, Some(dec!(2)));
+        assert_eq!(all_time.summary.percent, Some(dec!(0.02)));
+        assert_eq!(all_time.data_quality.status, QualityStatus::Partial);
+        assert!(all_time
+            .data_quality
+            .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+        assert!(all_time
+            .summary
+            .reasons
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+
+        // Windowed holdings return (day 1 -> day 2) depends only on observed market
+        // prices ($101 -> $102), not ending book basis, so it stays Ok without warning.
+        let mut windowed = performance_core(
+            &[day1.clone(), day2.clone()],
+            true,
+            Some(day1.date),
+            Baseline::PeriodStart,
+            false,
+            MeasureProfile::Dashboard,
+            true,
+            &currency,
+        );
+        apply_dashboard_amount(&mut windowed, &[day1, day2], true);
+        assert!(!windowed
+            .data_quality
+            .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+        assert!(!windowed
+            .summary
+            .reasons
             .contains(&QualityNote::DefaultUnitPriceFallback));
     }
 }

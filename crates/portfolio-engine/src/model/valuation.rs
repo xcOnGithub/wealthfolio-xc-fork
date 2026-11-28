@@ -198,6 +198,8 @@ pub struct DailyValuation {
     pub basis_status: BasisStatus,
     #[serde(default)]
     pub uses_default_unit_price: bool,
+    #[serde(default)]
+    pub uses_default_unit_price_basis: bool,
     pub flow: DailyFlow,
 }
 
@@ -224,6 +226,7 @@ impl DailyValuation {
             value_status: self.value_status,
             basis_status: self.basis_status,
             uses_default_unit_price: self.uses_default_unit_price,
+            uses_default_unit_price_basis: self.uses_default_unit_price_basis,
             flow: DailyFlow {
                 inflow_base: r(self.flow.inflow_base),
                 outflow_base: r(self.flow.outflow_base),

@@ -37,8 +37,9 @@ use super::dto::{
     AccountIdQuery, AllocationFilterBody, AllocationHoldingsQuery, AssetHoldingsFilterBody,
     AssetHoldingsQuery, AssetLotsQuery, CheckHoldingsImportRequest, CheckHoldingsImportResult,
     CurrentValuationBody, DeleteSnapshotQuery, FilterBody, HistoryFilterBody, HistoryQuery,
-    HoldingItemQuery, HoldingsSnapshotInput, ImportHoldingsCsvRequest, ImportHoldingsCsvResult,
-    SaveManualHoldingsRequest, SnapshotDateQuery, SnapshotInfo, SnapshotsQuery, SymbolCheckResult,
+    HoldingItemQuery, HoldingsPositionInput, HoldingsSnapshotInput, ImportHoldingsCsvRequest,
+    ImportHoldingsCsvResult, SaveManualHoldingsRequest, SnapshotDateQuery, SnapshotInfo,
+    SnapshotsQuery, SymbolCheckResult,
 };
 use super::mappers::{parse_date, parse_date_optional};
 
@@ -930,41 +931,9 @@ async fn import_single_snapshot_impl(
     let date = validate_holdings_import_snapshot(account_id, today, &validation_input)
         .map_err(|errors| anyhow::anyhow!(errors.join(" ")))?;
 
-    let mut positions: Vec<ManualHoldingInput> = Vec::new();
+    let mut positions: Vec<ManualHoldingInput> = Vec::with_capacity(snapshot_input.positions.len());
     for pos_input in &snapshot_input.positions {
-        let quantity = pos_input
-            .quantity
-            .parse::<Decimal>()
-            .map_err(|e| anyhow::anyhow!("Invalid quantity for {}: {}", pos_input.symbol, e))?;
-
-        // Parse average cost from CSV if provided, use for cost basis calculation
-        let average_cost = match pos_input
-            .avg_cost
-            .as_deref()
-            .filter(|value| !value.is_empty())
-        {
-            Some(value) => value.parse::<Decimal>().map_err(|e| {
-                anyhow::anyhow!("Invalid average cost for {}: {}", pos_input.symbol, e)
-            })?,
-            None => Decimal::ZERO,
-        };
-
-        positions.push(ManualHoldingInput {
-            cost_basis_status: None,
-            asset_id: pos_input.asset_id.clone(),
-            symbol: pos_input.symbol.clone(),
-            exchange_mic: pos_input.exchange_mic.clone(),
-            quantity,
-            currency: pos_input.currency.clone(),
-            average_cost,
-            name: None,
-            data_source: holdings_import_data_source(pos_input.quote_mode.as_deref()),
-            asset_kind: None,
-            quote_ccy: pos_input.quote_ccy.clone(),
-            instrument_type: pos_input.instrument_type.clone(),
-            provider_id: pos_input.provider_id.clone(),
-            provider_symbol: pos_input.provider_symbol.clone(),
-        });
+        positions.push(parse_csv_holding_position(pos_input)?);
     }
 
     let mut cash_balances: Vec<CashBalanceInput> = Vec::new();
@@ -1002,6 +971,47 @@ async fn import_single_snapshot_impl(
     Ok(())
 }
 
+fn parse_csv_holding_position(
+    pos_input: &HoldingsPositionInput,
+) -> Result<ManualHoldingInput, anyhow::Error> {
+    let quantity = pos_input
+        .quantity
+        .parse::<Decimal>()
+        .map_err(|e| anyhow::anyhow!("Invalid quantity for {}: {}", pos_input.symbol, e))?;
+
+    // Parse average cost from CSV if provided; preserve explicit zero vs blank via basis status.
+    let average_cost = match pos_input
+        .avg_cost
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value
+            .parse::<Decimal>()
+            .map_err(|e| anyhow::anyhow!("Invalid average cost for {}: {}", pos_input.symbol, e))?,
+        None => Decimal::ZERO,
+    };
+    let cost_basis_status = Some(ManualHoldingInput::interactive_basis_status(
+        pos_input.avg_cost.as_deref(),
+    ));
+
+    Ok(ManualHoldingInput {
+        cost_basis_status,
+        asset_id: pos_input.asset_id.clone(),
+        symbol: pos_input.symbol.clone(),
+        exchange_mic: pos_input.exchange_mic.clone(),
+        quantity,
+        currency: pos_input.currency.clone(),
+        average_cost,
+        name: None,
+        data_source: holdings_import_data_source(pos_input.quote_mode.as_deref()),
+        asset_kind: None,
+        quote_ccy: pos_input.quote_ccy.clone(),
+        instrument_type: pos_input.instrument_type.clone(),
+        provider_id: pos_input.provider_id.clone(),
+        provider_symbol: pos_input.provider_symbol.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use axum::response::IntoResponse;
@@ -1031,5 +1041,36 @@ mod tests {
     fn other_holdings_save_failures_stay_untyped() {
         let error = manual_holdings_error(ManualHoldingsSaveError::Invalid("bad row".to_string()));
         assert!(matches!(error, ApiError::Anyhow(_)));
+    }
+
+    #[test]
+    fn csv_import_preserves_explicit_zero_basis_versus_blank() {
+        use wealthfolio_core::portfolio::economic_events::BasisStatus;
+
+        let make_row = |avg_cost: Option<&str>| HoldingsPositionInput {
+            asset_id: None,
+            symbol: "MMF".to_string(),
+            quantity: "100".to_string(),
+            avg_cost: avg_cost.map(ToString::to_string),
+            currency: "USD".to_string(),
+            exchange_mic: None,
+            quote_ccy: None,
+            instrument_type: None,
+            quote_mode: None,
+            provider_id: None,
+            provider_symbol: None,
+        };
+
+        let explicit_zero = parse_csv_holding_position(&make_row(Some("0"))).expect("parse zero");
+        assert_eq!(explicit_zero.average_cost, Decimal::ZERO);
+        assert_eq!(explicit_zero.cost_basis_status, Some(BasisStatus::Complete));
+
+        let blank = parse_csv_holding_position(&make_row(Some(""))).expect("parse blank");
+        assert_eq!(blank.average_cost, Decimal::ZERO);
+        assert_eq!(blank.cost_basis_status, Some(BasisStatus::Unknown));
+
+        let missing = parse_csv_holding_position(&make_row(None)).expect("parse missing");
+        assert_eq!(missing.average_cost, Decimal::ZERO);
+        assert_eq!(missing.cost_basis_status, Some(BasisStatus::Unknown));
     }
 }

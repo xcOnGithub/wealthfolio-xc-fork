@@ -31,6 +31,10 @@ use wealthfolio_core::Result;
 // MANUAL wins (explicit user override), then providers / others, then BROKER.
 // `quotes.close` is stored as TEXT, so SQL comparisons cast it to REAL.
 // Unqualified column form — for use inside diesel typed queries.
+const SQL_ELIGIBLE_CLOSE_EXPR: &str =
+    "(CASE WHEN CAST(close AS REAL) > 0 AND CAST(close AS REAL) <= 1e20 THEN 1 ELSE 0 END)";
+const SQL_ELIGIBLE_CLOSE_EXPR_Q: &str =
+    "(CASE WHEN CAST(q.close AS REAL) > 0 AND CAST(q.close AS REAL) <= 1e20 THEN 1 ELSE 0 END)";
 const SOURCE_PRIORITY_CASE: &str =
     "(CASE source WHEN 'MANUAL' THEN 1 WHEN 'BROKER' THEN 3 ELSE 2 END \
      + CASE WHEN CAST(close AS REAL) > 0 AND CAST(close AS REAL) <= 1e20 THEN 0 ELSE 10 END)";
@@ -110,6 +114,7 @@ fn latest_two_days_sql(asset_count: usize) -> String {
         DayQuotes AS ( \
             SELECT \
                 q.*, \
+                {eligible} AS sql_eligible, \
                 ROW_NUMBER() OVER (PARTITION BY q.asset_id, q.day ORDER BY {priority} ASC, q.timestamp DESC) as day_rn \
             FROM FirstDays f JOIN quotes q ON q.asset_id = f.asset_id AND q.day >= f.first_day \
         ), \
@@ -123,6 +128,7 @@ fn latest_two_days_sql(asset_count: usize) -> String {
         FROM RankedQuotes \
         WHERE rn <= 2 \
         ORDER BY asset_id, rn",
+        eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
         priority = SOURCE_PRIORITY_CASE_Q,
     )
 }
@@ -223,73 +229,38 @@ pub(crate) fn best_per_day(rows: Vec<QuoteDB>) -> Vec<QuoteDB> {
     best
 }
 
-/// Parses the leading numeric prefix of `raw` the same way SQLite's
-/// `CAST(text AS REAL)` does (ignoring leading ASCII whitespace and trailing
-/// non-numeric text, returning `0.0` when no digits are present).
-fn sqlite_cast_real(raw: &str) -> f64 {
-    let s = raw.trim_start();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-        i += 1;
-    }
-    let mut has_digits = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_digits = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_digits = true;
-            i += 1;
-        }
-    }
-    if !has_digits {
-        return 0.0;
-    }
-    let mut end = i;
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        let mut exp_i = i + 1;
-        if exp_i < bytes.len() && matches!(bytes[exp_i], b'+' | b'-') {
-            exp_i += 1;
-        }
-        let exp_digits_start = exp_i;
-        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
-            exp_i += 1;
-        }
-        if exp_i > exp_digits_start {
-            end = exp_i;
-        }
-    }
-    s[..end].parse::<f64>().unwrap_or(0.0)
+#[derive(QueryableByName, Debug, Clone)]
+struct RankedQuoteRow {
+    #[diesel(embed)]
+    quote: QuoteDB,
+    #[diesel(sql_type = Integer)]
+    sql_eligible: i32,
 }
 
-/// True only when a SQLite-selected close failed exact `Decimal` eligibility
-/// *despite* passing SQLite's `CAST(close AS REAL) > 0 AND CAST(close AS REAL) <= 1e20`
-/// predicate (e.g., `100000000000000000001` rounding to `1e20`, `1e-30`, or
-/// `"12.5xyz"`). Every exact-Decimal-eligible close passes SQLite's predicate, so
-/// rows that already failed SQLite's check (like `$0` broker placeholders) cannot
-/// have shadowed an eligible quote on the same day.
-fn needs_exact_same_day_recovery(close: &str) -> bool {
-    if is_eligible_close(close) {
-        return false;
-    }
-    let real = sqlite_cast_real(close);
-    real > 0.0 && real <= 1e20
+/// True only when SQLite's `CAST(close AS REAL)` tie-breaker treated the row as
+/// eligible (`sql_eligible != 0`) yet exact `Decimal` validation rejects it
+/// (e.g., `100000000000000008193` rounded to `1e20` by SQLite, `1e-30`, or
+/// `"12.5xyz"`). Using SQLite's own eligibility column guarantees zero parser
+/// mismatch and zero extra queries for `$0`/non-positive placeholders.
+fn needs_exact_same_day_recovery(close: &str, sql_eligible: i32) -> bool {
+    sql_eligible != 0 && !is_eligible_close(close)
 }
 
 /// Batch re-ranks only those `(asset_id, day)` pairs whose selected close passed
-/// SQLite's `REAL` eligibility tie-breaker but failed exact `Decimal` validation.
-/// Zero extra queries for normal quotes and for `$0`/non-positive placeholders.
-fn recover_exact_same_day_quotes(conn: &mut SqliteConnection, rows: &mut [QuoteDB]) -> Result<()> {
+/// SQLite's `REAL` eligibility tie-breaker (`sql_eligible != 0`) but failed
+/// exact `Decimal` validation. Zero extra queries for normal quotes and for
+/// `$0`/non-positive placeholders.
+fn recover_exact_same_day_quotes(
+    conn: &mut SqliteConnection,
+    rows: &mut [RankedQuoteRow],
+) -> Result<()> {
     let mut keys: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for row in rows.iter() {
-        if needs_exact_same_day_recovery(&row.close)
-            && seen.insert((row.asset_id.as_str(), row.day.as_str()))
+        if needs_exact_same_day_recovery(&row.quote.close, row.sql_eligible)
+            && seen.insert((row.quote.asset_id.as_str(), row.quote.day.as_str()))
         {
-            keys.push((row.asset_id.clone(), row.day.clone()));
+            keys.push((row.quote.asset_id.clone(), row.quote.day.clone()));
         }
     }
     if keys.is_empty() {
@@ -320,18 +291,27 @@ fn recover_exact_same_day_quotes(conn: &mut SqliteConnection, rows: &mut [QuoteD
         }
     }
     for row in rows.iter_mut() {
-        if needs_exact_same_day_recovery(&row.close) {
-            if let Some(best) = recovered.get(&(row.asset_id.clone(), row.day.clone())) {
-                *row = best.clone();
+        if needs_exact_same_day_recovery(&row.quote.close, row.sql_eligible) {
+            if let Some(best) = recovered.get(&(row.quote.asset_id.clone(), row.quote.day.clone()))
+            {
+                row.quote = best.clone();
             }
         }
     }
     Ok(())
 }
 
-fn recover_exact_same_day_quote(conn: &mut SqliteConnection, mut row: QuoteDB) -> Result<QuoteDB> {
-    recover_exact_same_day_quotes(conn, std::slice::from_mut(&mut row))?;
-    Ok(row)
+fn recover_exact_same_day_quote(
+    conn: &mut SqliteConnection,
+    row: QuoteDB,
+    sql_eligible: i32,
+) -> Result<QuoteDB> {
+    let mut ranked = RankedQuoteRow {
+        quote: row,
+        sql_eligible,
+    };
+    recover_exact_same_day_quotes(conn, std::slice::from_mut(&mut ranked))?;
+    Ok(ranked.quote)
 }
 
 pub struct MarketDataRepository {
@@ -752,16 +732,26 @@ impl QuoteStore for MarketDataRepository {
                 quotes_dsl::day.desc(),
                 diesel::dsl::sql::<Integer>(SOURCE_PRIORITY_CASE).asc(),
             ))
+            .select((
+                QuoteDB::as_select(),
+                diesel::dsl::sql::<Integer>(SQL_ELIGIBLE_CLOSE_EXPR),
+            ))
             .into_boxed();
 
         if let Some(src) = source {
             query = query.filter(quotes_dsl::source.eq(src.to_storage_string()));
         }
 
-        let result = query.first::<QuoteDB>(&mut conn).optional().into_core()?;
+        let result = query
+            .first::<(QuoteDB, i32)>(&mut conn)
+            .optional()
+            .into_core()?;
         let result = match (result, source) {
-            (Some(row), None) => Some(recover_exact_same_day_quote(&mut conn, row)?),
-            (other, _) => other,
+            (Some((row, sql_eligible)), None) => {
+                Some(recover_exact_same_day_quote(&mut conn, row, sql_eligible)?)
+            }
+            (Some((row, _)), Some(_)) => Some(row),
+            (None, _) => None,
         };
 
         Ok(result.map(Quote::from))
@@ -784,24 +774,26 @@ impl QuoteStore for MarketDataRepository {
                 "WITH RankedQuotes AS ( \
                     SELECT \
                         q.*, \
+                        {eligible} AS sql_eligible, \
                         ROW_NUMBER() OVER (PARTITION BY q.asset_id, q.day ORDER BY {priority} ASC, q.timestamp DESC) as rn \
                     FROM quotes q \
                     WHERE q.asset_id = ? AND q.day >= ? AND q.day <= ? \
                 ) \
                 SELECT * FROM RankedQuotes WHERE rn = 1 \
                 ORDER BY day ASC",
+                eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
                 priority = SOURCE_PRIORITY_CASE_Q
             );
 
-            let mut results: Vec<QuoteDB> = sql_query(sql)
+            let mut results: Vec<RankedQuoteRow> = sql_query(sql)
                 .bind::<Text, _>(asset_id.as_str())
                 .bind::<Text, _>(start_str)
                 .bind::<Text, _>(end_str)
-                .load::<QuoteDB>(&mut conn)
+                .load::<RankedQuoteRow>(&mut conn)
                 .into_core()?;
 
             recover_exact_same_day_quotes(&mut conn, &mut results)?;
-            return Ok(results.into_iter().map(Quote::from).collect());
+            return Ok(results.into_iter().map(|r| Quote::from(r.quote)).collect());
         }
 
         let src = match source {
@@ -847,6 +839,7 @@ impl QuoteStore for MarketDataRepository {
                     "WITH RankedQuotes AS ( \
                         SELECT \
                             q.*, \
+                            0 AS sql_eligible, \
                             ROW_NUMBER() OVER (PARTITION BY q.asset_id ORDER BY q.day DESC, {priority} ASC) as rn \
                         FROM quotes q WHERE q.asset_id IN ({placeholders}) AND q.source = ? \
                     ) \
@@ -860,11 +853,13 @@ impl QuoteStore for MarketDataRepository {
                     "WITH RankedQuotes AS ( \
                         SELECT \
                             q.*, \
+                            {eligible} AS sql_eligible, \
                             ROW_NUMBER() OVER (PARTITION BY q.asset_id ORDER BY q.day DESC, {priority} ASC) as rn \
                         FROM quotes q WHERE q.asset_id IN ({placeholders}) \
                     ) \
                     SELECT * FROM RankedQuotes WHERE rn = 1 \
                     ORDER BY asset_id",
+                    eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
                     priority = SOURCE_PRIORITY_CASE_Q,
                     placeholders = placeholders
                 )
@@ -880,14 +875,18 @@ impl QuoteStore for MarketDataRepository {
                 query_builder = query_builder.bind::<Text, _>(src.to_storage_string());
             }
 
-            let mut ranked_quotes_db: Vec<QuoteDB> =
-                query_builder.load::<QuoteDB>(&mut conn).into_core()?;
+            let mut ranked_quotes_db: Vec<RankedQuoteRow> = query_builder
+                .load::<RankedQuoteRow>(&mut conn)
+                .into_core()?;
             if source.is_none() {
                 recover_exact_same_day_quotes(&mut conn, &mut ranked_quotes_db)?;
             }
 
-            for quote_db in ranked_quotes_db {
-                result.insert(AssetId::new(quote_db.asset_id.clone()), quote_db.into());
+            for ranked in ranked_quotes_db {
+                result.insert(
+                    AssetId::new(ranked.quote.asset_id.clone()),
+                    ranked.quote.into(),
+                );
             }
         }
 
@@ -916,14 +915,15 @@ impl QuoteStore for MarketDataRepository {
                 query_builder = query_builder.bind::<Text, _>(*sym);
             }
 
-            let mut ranked_quotes_db: Vec<QuoteDB> =
-                query_builder.load::<QuoteDB>(&mut conn).into_core()?;
+            let mut ranked_quotes_db: Vec<RankedQuoteRow> = query_builder
+                .load::<RankedQuoteRow>(&mut conn)
+                .into_core()?;
             recover_exact_same_day_quotes(&mut conn, &mut ranked_quotes_db)?;
 
             let mut current_asset_quotes: Vec<Quote> = Vec::new();
 
-            for quote_db in ranked_quotes_db {
-                let quote = Quote::from(quote_db);
+            for ranked in ranked_quotes_db {
+                let quote = Quote::from(ranked.quote);
 
                 if current_asset_quotes.is_empty()
                     || quote.asset_id == current_asset_quotes[0].asset_id
@@ -984,13 +984,19 @@ impl QuoteStore for MarketDataRepository {
                 quotes_dsl::day.desc(),
                 diesel::dsl::sql::<Integer>(SOURCE_PRIORITY_CASE).asc(),
             ))
-            .first::<QuoteDB>(&mut conn)
+            .select((
+                QuoteDB::as_select(),
+                diesel::dsl::sql::<Integer>(SQL_ELIGIBLE_CLOSE_EXPR),
+            ))
+            .first::<(QuoteDB, i32)>(&mut conn)
             .optional()
             .into_core()?;
 
         match query_result {
-            Some(quote_db) => Ok(Quote::from(recover_exact_same_day_quote(
-                &mut conn, quote_db,
+            Some((quote_db, sql_eligible)) => Ok(Quote::from(recover_exact_same_day_quote(
+                &mut conn,
+                quote_db,
+                sql_eligible,
             )?)),
             None => Err(wealthfolio_core::errors::Error::Database(
                 wealthfolio_core::errors::DatabaseError::NotFound(format!(
@@ -1017,11 +1023,13 @@ impl QuoteStore for MarketDataRepository {
                 "WITH RankedQuotes AS ( \
                     SELECT \
                         q.*, \
+                        {eligible} AS sql_eligible, \
                         ROW_NUMBER() OVER (PARTITION BY q.asset_id ORDER BY q.day DESC, {priority} ASC, q.timestamp DESC) as rn \
                     FROM quotes q WHERE q.asset_id IN ({placeholders}) \
                 ) \
                 SELECT * FROM RankedQuotes WHERE rn = 1 \
                 ORDER BY asset_id",
+                eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
                 priority = SOURCE_PRIORITY_CASE_Q,
                 placeholders = placeholders
             );
@@ -1032,12 +1040,13 @@ impl QuoteStore for MarketDataRepository {
                 query_builder = query_builder.bind::<Text, _>(symbol_val);
             }
 
-            let mut ranked_quotes_db: Vec<QuoteDB> =
-                query_builder.load::<QuoteDB>(&mut conn).into_core()?;
+            let mut ranked_quotes_db: Vec<RankedQuoteRow> = query_builder
+                .load::<RankedQuoteRow>(&mut conn)
+                .into_core()?;
             recover_exact_same_day_quotes(&mut conn, &mut ranked_quotes_db)?;
 
-            for quote_db in ranked_quotes_db {
-                result.insert(quote_db.asset_id.clone(), quote_db.into());
+            for ranked in ranked_quotes_db {
+                result.insert(ranked.quote.asset_id.clone(), ranked.quote.into());
             }
         }
 
@@ -1095,9 +1104,10 @@ impl QuoteStore for MarketDataRepository {
                             LIMIT 1) AS quote_id \
                     FROM requested \
                  ) \
-                 SELECT q.* FROM SelectedQuotes selected \
+                 SELECT q.*, {eligible} AS sql_eligible FROM SelectedQuotes selected \
                  JOIN quotes q ON q.id = selected.quote_id \
                  ORDER BY q.asset_id",
+                eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
                 priority = SOURCE_PRIORITY_CASE_Q,
             );
             let mut query = Box::new(sql_query(sql)).into_boxed::<Sqlite>();
@@ -1105,10 +1115,10 @@ impl QuoteStore for MarketDataRepository {
                 query = query.bind::<Text, _>(asset_id);
                 query = query.bind::<Text, _>(requested_date.format("%Y-%m-%d").to_string());
             }
-            let mut rows = query.load::<QuoteDB>(&mut conn).into_core()?;
+            let mut rows = query.load::<RankedQuoteRow>(&mut conn).into_core()?;
             recover_exact_same_day_quotes(&mut conn, &mut rows)?;
-            for row in rows {
-                let quote: Quote = row.into();
+            for ranked in rows {
+                let quote: Quote = ranked.quote.into();
                 result.insert(quote.asset_id.clone(), quote);
             }
         }
@@ -1204,7 +1214,7 @@ impl QuoteStore for MarketDataRepository {
             let sql = if source.is_some() {
                 format!(
                     "WITH requested(asset_id, start_day) AS (VALUES {request_values}) \
-                     SELECT q.* FROM quotes q \
+                     SELECT q.*, 0 AS sql_eligible FROM quotes q \
                      JOIN requested r ON r.asset_id = q.asset_id \
                      WHERE q.day >= r.start_day AND q.day <= ? AND q.source = ? \
                      ORDER BY q.asset_id, q.day ASC"
@@ -1214,6 +1224,7 @@ impl QuoteStore for MarketDataRepository {
                     "WITH requested(asset_id, start_day) AS (VALUES {request_values}), \
                      RankedQuotes AS ( \
                         SELECT q.*, \
+                            {eligible} AS sql_eligible, \
                             ROW_NUMBER() OVER (PARTITION BY q.asset_id, q.day ORDER BY {priority} ASC, q.timestamp DESC) as rn \
                         FROM quotes q \
                         JOIN requested r ON r.asset_id = q.asset_id \
@@ -1221,6 +1232,7 @@ impl QuoteStore for MarketDataRepository {
                      ) \
                      SELECT * FROM RankedQuotes WHERE rn = 1 \
                      ORDER BY asset_id, day ASC",
+                    eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
                     priority = SOURCE_PRIORITY_CASE_Q,
                 )
             };
@@ -1233,11 +1245,11 @@ impl QuoteStore for MarketDataRepository {
             if let Some(source) = source {
                 query = query.bind::<Text, _>(source.to_storage_string());
             }
-            let mut rows = query.load::<QuoteDB>(&mut conn).into_core()?;
+            let mut rows = query.load::<RankedQuoteRow>(&mut conn).into_core()?;
             if source.is_none() {
                 recover_exact_same_day_quotes(&mut conn, &mut rows)?;
             }
-            result.extend(rows.into_iter().map(Quote::from));
+            result.extend(rows.into_iter().map(|r| Quote::from(r.quote)));
         }
 
         result.sort_by(|left, right| {
@@ -1260,6 +1272,8 @@ impl QuoteStore for MarketDataRepository {
         struct ForwardFilledQuoteRow {
             #[diesel(embed)]
             quote: QuoteDB,
+            #[diesel(sql_type = Integer)]
+            sql_eligible: i32,
             #[diesel(sql_type = Text)]
             requested_day: String,
         }
@@ -1295,11 +1309,12 @@ impl QuoteStore for MarketDataRepository {
                             LIMIT 1) AS quote_id \
                     FROM requested \
                  ) \
-                 SELECT q.*, selected.requested_day \
+                 SELECT q.*, {eligible} AS sql_eligible, selected.requested_day \
                  FROM SelectedQuotes selected \
                  JOIN quotes q ON q.id = selected.quote_id \
                  ORDER BY q.asset_id, selected.requested_day",
                 request_values = request_values,
+                eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
                 priority = SOURCE_PRIORITY_CASE_Q,
             );
 
@@ -1316,14 +1331,18 @@ impl QuoteStore for MarketDataRepository {
             let rows: Vec<ForwardFilledQuoteRow> = query_builder
                 .load::<ForwardFilledQuoteRow>(&mut conn)
                 .into_core()?;
-            let mut quotes: Vec<QuoteDB> = Vec::with_capacity(rows.len());
+            let mut quotes: Vec<RankedQuoteRow> = Vec::with_capacity(rows.len());
             let mut requested_days: Vec<String> = Vec::with_capacity(rows.len());
             for item in rows {
-                quotes.push(item.quote);
+                quotes.push(RankedQuoteRow {
+                    quote: item.quote,
+                    sql_eligible: item.sql_eligible,
+                });
                 requested_days.push(item.requested_day);
             }
             recover_exact_same_day_quotes(&mut conn, &mut quotes)?;
-            for (mut row, requested_day) in quotes.into_iter().zip(requested_days) {
+            for (ranked, requested_day) in quotes.into_iter().zip(requested_days) {
+                let mut row = ranked.quote;
                 row.day = requested_day.clone();
                 row.timestamp = format!("{requested_day}T12:00:00+00:00");
                 let quote: Quote = row.into();
@@ -1356,14 +1375,15 @@ impl QuoteStore for MarketDataRepository {
                 query_builder = query_builder.bind::<Text, _>(symbol_val);
             }
 
-            let mut ranked_quotes_db: Vec<QuoteDB> =
-                query_builder.load::<QuoteDB>(&mut conn).into_core()?;
+            let mut ranked_quotes_db: Vec<RankedQuoteRow> = query_builder
+                .load::<RankedQuoteRow>(&mut conn)
+                .into_core()?;
             recover_exact_same_day_quotes(&mut conn, &mut ranked_quotes_db)?;
 
             let mut current_asset_quotes: Vec<Quote> = Vec::new();
 
-            for quote_db in ranked_quotes_db {
-                let quote = Quote::from(quote_db);
+            for ranked in ranked_quotes_db {
+                let quote = Quote::from(ranked.quote);
 
                 if current_asset_quotes.is_empty()
                     || quote.asset_id == current_asset_quotes[0].asset_id
@@ -1573,11 +1593,17 @@ impl QuoteStore for MarketDataRepository {
                 diesel::dsl::sql::<Integer>(SOURCE_PRIORITY_CASE).asc(),
                 quotes_dsl::timestamp.desc(),
             ))
-            .first::<QuoteDB>(&mut conn)
+            .select((
+                QuoteDB::as_select(),
+                diesel::dsl::sql::<Integer>(SQL_ELIGIBLE_CLOSE_EXPR),
+            ))
+            .first::<(QuoteDB, i32)>(&mut conn)
             .optional()
             .into_core()?;
         let result = match result {
-            Some(row) => Some(recover_exact_same_day_quote(&mut conn, row)?),
+            Some((row, sql_eligible)) => {
+                Some(recover_exact_same_day_quote(&mut conn, row, sql_eligible)?)
+            }
             None => None,
         };
 
@@ -1593,21 +1619,23 @@ impl QuoteStore for MarketDataRepository {
             "WITH RankedQuotes AS ( \
                 SELECT \
                     q.*, \
+                    {eligible} AS sql_eligible, \
                     ROW_NUMBER() OVER (PARTITION BY q.asset_id, q.day ORDER BY {priority} ASC, q.timestamp DESC) as rn \
                 FROM quotes q WHERE q.asset_id = ? \
             ) \
             SELECT * FROM RankedQuotes WHERE rn = 1 \
             ORDER BY day DESC",
+            eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
             priority = SOURCE_PRIORITY_CASE_Q
         );
 
-        let mut results: Vec<QuoteDB> = sql_query(sql)
+        let mut results: Vec<RankedQuoteRow> = sql_query(sql)
             .bind::<Text, _>(symbol)
-            .load::<QuoteDB>(&mut conn)
+            .load::<RankedQuoteRow>(&mut conn)
             .into_core()?;
 
         recover_exact_same_day_quotes(&mut conn, &mut results)?;
-        Ok(results.into_iter().map(Quote::from).collect())
+        Ok(results.into_iter().map(|r| Quote::from(r.quote)).collect())
     }
 
     fn get_all_historical_quotes(&self) -> Result<Vec<Quote>> {
@@ -1617,18 +1645,22 @@ impl QuoteStore for MarketDataRepository {
             "WITH RankedQuotes AS ( \
                 SELECT \
                     q.*, \
+                    {eligible} AS sql_eligible, \
                     ROW_NUMBER() OVER (PARTITION BY q.asset_id, q.day ORDER BY {priority} ASC, q.timestamp DESC) as rn \
                 FROM quotes q \
             ) \
             SELECT * FROM RankedQuotes WHERE rn = 1 \
             ORDER BY day DESC",
+            eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
             priority = SOURCE_PRIORITY_CASE_Q
         );
 
-        let mut results: Vec<QuoteDB> = sql_query(sql).load::<QuoteDB>(&mut conn).into_core()?;
+        let mut results: Vec<RankedQuoteRow> = sql_query(sql)
+            .load::<RankedQuoteRow>(&mut conn)
+            .into_core()?;
 
         recover_exact_same_day_quotes(&mut conn, &mut results)?;
-        Ok(results.into_iter().map(Quote::from).collect())
+        Ok(results.into_iter().map(|r| Quote::from(r.quote)).collect())
     }
 
     fn get_quotes_in_range(
@@ -1646,24 +1678,26 @@ impl QuoteStore for MarketDataRepository {
             "WITH RankedQuotes AS ( \
                 SELECT \
                     q.*, \
+                    {eligible} AS sql_eligible, \
                     ROW_NUMBER() OVER (PARTITION BY q.asset_id, q.day ORDER BY {priority} ASC, q.timestamp DESC) as rn \
                 FROM quotes q \
                 WHERE q.asset_id = ? AND q.day >= ? AND q.day <= ? \
             ) \
             SELECT * FROM RankedQuotes WHERE rn = 1 \
             ORDER BY day ASC",
+            eligible = SQL_ELIGIBLE_CLOSE_EXPR_Q,
             priority = SOURCE_PRIORITY_CASE_Q
         );
 
-        let mut results: Vec<QuoteDB> = sql_query(sql)
+        let mut results: Vec<RankedQuoteRow> = sql_query(sql)
             .bind::<Text, _>(symbol)
             .bind::<Text, _>(start_str)
             .bind::<Text, _>(end_str)
-            .load::<QuoteDB>(&mut conn)
+            .load::<RankedQuoteRow>(&mut conn)
             .into_core()?;
 
         recover_exact_same_day_quotes(&mut conn, &mut results)?;
-        Ok(results.into_iter().map(Quote::from).collect())
+        Ok(results.into_iter().map(|r| Quote::from(r.quote)).collect())
     }
 
     fn find_duplicate_quotes(&self, symbol: &str, date: NaiveDate) -> Result<Vec<Quote>> {
@@ -3696,10 +3730,11 @@ mod tests {
         let d1 = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
         let d2 = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
         let d3 = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
-        // 10^20 + 1 rounds to 1e20 in IEEE-754 f64 (SQLite CAST(... AS REAL)),
-        // so SQLite REAL comparison treats it as <= 1e20, whereas exact Decimal
-        // rejects it (> MAX_MAGNITUDE).
-        let oversized: Decimal = "100000000000000000001".parse().unwrap();
+        // Bundled SQLCipher's sqlite3AtoF rounds 100000000000000008193 to 1e20
+        // (<= 1e20 in SQLite) even though Rust's str::parse::<f64>() rounds it
+        // above 1e20. Using SQLite's own eligibility column guarantees exact
+        // same-day recovery regardless of float parser differences.
+        let oversized: Decimal = "100000000000000008193".parse().unwrap();
 
         repo.save_quote(&quote_with_source(asset_id, d1, "YAHOO", Decimal::from(1)))
             .await
@@ -3757,19 +3792,17 @@ mod tests {
         assert_eq!(pair.latest.close, Decimal::from(2));
         assert_eq!(pair.previous.as_ref().unwrap().close, Decimal::from(1));
 
-        // Zero/non-positive/over-range closes that already failed SQLite's REAL check
-        // must never trigger per-row recovery queries.
-        assert!(!needs_exact_same_day_recovery("0"));
-        assert!(!needs_exact_same_day_recovery("0.00"));
-        assert!(!needs_exact_same_day_recovery("-5"));
-        assert!(!needs_exact_same_day_recovery("1000000000000000000000"));
-        assert!(!needs_exact_same_day_recovery(""));
-        assert!(!needs_exact_same_day_recovery("not-a-number"));
-        assert!(!needs_exact_same_day_recovery("100000000000000000000")); // exact MAX_MAGNITUDE is eligible
-                                                                          // Closes that falsely passed SQLite's REAL check must trigger batched recovery.
-        assert!(needs_exact_same_day_recovery("100000000000000000001"));
-        assert!(needs_exact_same_day_recovery("1e-30"));
-        assert!(needs_exact_same_day_recovery("12.5xyz"));
+        // Rows that SQLite already marked ineligible (sql_eligible == 0) never
+        // trigger recovery queries; only sql_eligible != 0 rows failing exact
+        // Decimal eligibility trigger recovery.
+        assert!(!needs_exact_same_day_recovery("0", 0));
+        assert!(!needs_exact_same_day_recovery("-5", 0));
+        assert!(!needs_exact_same_day_recovery("1000000000000000000000", 0));
+        assert!(!needs_exact_same_day_recovery("100000000000000000000", 1));
+        assert!(needs_exact_same_day_recovery("100000000000000008193", 1));
+        assert!(needs_exact_same_day_recovery("100000000000000000001", 1));
+        assert!(needs_exact_same_day_recovery("1e-30", 1));
+        assert!(needs_exact_same_day_recovery("12.5xyz", 1));
 
         // Historical query with zero-close day plus oversized-manual day returns exact rows.
         repo.save_quote(&quote_with_source(asset_id, d3, "BROKER", Decimal::ZERO))

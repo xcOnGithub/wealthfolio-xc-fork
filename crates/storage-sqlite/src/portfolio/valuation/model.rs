@@ -44,6 +44,7 @@ pub struct DailyAccountValuationDB {
     pub basis_status: String,
     pub calculated_at: String,
     pub uses_default_unit_price: bool,
+    pub uses_default_unit_price_basis: bool,
 }
 
 impl From<DailyAccountValuation> for DailyAccountValuationDB {
@@ -103,6 +104,7 @@ impl From<DailyAccountValuation> for DailyAccountValuationDB {
             basis_status: value.basis_status.as_str().to_string(),
             calculated_at: value.calculated_at.to_rfc3339(),
             uses_default_unit_price: value.uses_default_unit_price,
+            uses_default_unit_price_basis: value.uses_default_unit_price_basis,
         }
     }
 }
@@ -147,6 +149,7 @@ impl From<DailyAccountValuationDB> for DailyAccountValuation {
             value_status: ValuationStatus::from_code(&value.value_status),
             basis_status: BasisStatus::from_code(&value.basis_status),
             uses_default_unit_price: value.uses_default_unit_price,
+            uses_default_unit_price_basis: value.uses_default_unit_price_basis,
             calculated_at: DateTime::parse_from_rfc3339(&value.calculated_at)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
@@ -195,6 +198,7 @@ mod tests {
             basis_status: "PARTIAL_UNKNOWN".to_string(),
             calculated_at: "2026-04-22T00:00:00Z".to_string(),
             uses_default_unit_price: false,
+            uses_default_unit_price_basis: false,
         };
 
         let valuation = DailyAccountValuation::from(db_value);
@@ -210,6 +214,7 @@ mod tests {
         );
         assert_eq!(valuation.basis_status, BasisStatus::PartialUnknown);
         assert!(!valuation.uses_default_unit_price);
+        assert!(!valuation.uses_default_unit_price_basis);
     }
 
     // Issue #1609: the exact mixture is a new persisted code. It must survive
@@ -241,6 +246,7 @@ mod tests {
             basis_status: "COMPLETE".to_string(),
             calculated_at: "2026-04-23T00:00:00Z".to_string(),
             uses_default_unit_price: true,
+            uses_default_unit_price_basis: true,
         };
 
         let valuation = DailyAccountValuation::from(db_value);
@@ -250,11 +256,13 @@ mod tests {
         );
         assert!(!valuation.external_flow_source.is_degraded());
         assert!(valuation.uses_default_unit_price);
+        assert!(valuation.uses_default_unit_price_basis);
 
         let stored = DailyAccountValuationDB::from(valuation);
         assert_eq!(stored.external_flow_source, "MIXED_EXACT");
         assert_eq!(stored.external_inflow_base, "50");
         assert_eq!(stored.external_outflow_base, "70");
         assert!(stored.uses_default_unit_price);
+        assert!(stored.uses_default_unit_price_basis);
     }
 }

@@ -237,6 +237,7 @@ diesel::table! {
         basis_status -> Text,
         calculated_at -> Text,
         uses_default_unit_price -> Bool,
+        uses_default_unit_price_basis -> Bool,
     }
 }
 

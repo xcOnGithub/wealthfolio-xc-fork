@@ -559,6 +559,8 @@ pub struct DailyAccountValuation {
     pub basis_status: BasisStatus,
     #[serde(default)]
     pub uses_default_unit_price: bool,
+    #[serde(default)]
+    pub uses_default_unit_price_basis: bool,
     pub calculated_at: DateTime<Utc>,
 }
 
