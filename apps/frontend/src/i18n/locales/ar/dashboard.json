@@ -132,5 +132,7 @@
     "updating_quotes": "جارٍ تحديث الأسعار..."
   },
   "view_all": "عرض الكل",
-  "welcome_message": "مرحبًا بك في Wealthfolio"
+  "welcome_message": "مرحبًا بك في Wealthfolio",
+  "default_price_estimate_badge": "يستخدم السعر الافتراضي",
+  "default_price_estimate_notice": "يتضمن تقييمات تستخدم سعر الوحدة الافتراضي للأصل لعدم توفر سعر تاريخي؛ قد تعكس العوائد الانتقال بين الأسعار المفترضة والمرصودة."
 }

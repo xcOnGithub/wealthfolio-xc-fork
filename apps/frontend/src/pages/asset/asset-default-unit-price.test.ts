@@ -5,6 +5,7 @@ import {
   DEFAULT_UNIT_PRICE_KEY,
   explicitDefaultUnitPrice,
   MAX_DEFAULT_UNIT_PRICE,
+  resolveDefaultUnitPriceCurrencyChange,
 } from "./asset-default-unit-price";
 
 describe("asset-default-unit-price", () => {
@@ -46,5 +47,46 @@ describe("asset-default-unit-price", () => {
     const cleared = applyDefaultUnitPrice(withPrice, null);
     expect(cleared).toEqual({ contractMultiplier: 10 });
     expect(cleared).not.toHaveProperty(DEFAULT_UNIT_PRICE_KEY);
+  });
+
+  it("converts between equivalent subunit and major currencies without float drift", () => {
+    expect(resolveDefaultUnitPriceCurrencyChange(100, "GBp", "GBP")).toEqual({
+      status: "converted",
+      value: 1,
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(1, "GBP", "GBp")).toEqual({
+      status: "converted",
+      value: 100,
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(1.15, "GBp", "GBP")).toEqual({
+      status: "converted",
+      value: 0.0115,
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(1.234, "KWD", "KWF")).toEqual({
+      status: "converted",
+      value: 1234,
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(1234, "KWF", "KWD")).toEqual({
+      status: "converted",
+      value: 1.234,
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(100, "GBp", "GBX")).toEqual({
+      status: "unchanged",
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(null, "USD", "EUR")).toEqual({
+      status: "unchanged",
+    });
+  });
+
+  it("requires confirmation across different major currencies or out-of-range scaling", () => {
+    expect(resolveDefaultUnitPriceCurrencyChange(1, "USD", "EUR")).toEqual({
+      status: "needsConfirmation",
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(100, "GBp", "USD")).toEqual({
+      status: "needsConfirmation",
+    });
+    expect(resolveDefaultUnitPriceCurrencyChange(1e19, "GBP", "GBp")).toEqual({
+      status: "needsConfirmation",
+    });
   });
 });

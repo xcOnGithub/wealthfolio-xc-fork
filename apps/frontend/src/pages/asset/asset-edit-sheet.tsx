@@ -88,6 +88,7 @@ import {
   CASH_EQUIVALENT_DEFAULT_UNIT_PRICE,
   explicitDefaultUnitPrice,
   MAX_DEFAULT_UNIT_PRICE,
+  resolveDefaultUnitPriceCurrencyChange,
 } from "./asset-default-unit-price";
 import { serializeProviderConfig } from "./asset-provider-config";
 import { useAssetProfileMutations } from "./hooks/use-asset-profile-mutations";
@@ -654,6 +655,16 @@ export function AssetEditSheet({
   const watchedInstrumentType = form.watch("instrumentType");
   const defaultMultiplier = instrumentDefaultMultiplier(watchedInstrumentType);
 
+  // Check if current asset kind is system-managed (shouldn't allow editing)
+  const isSystemManagedKind = asset?.kind === "FX";
+  const supportsDefaultUnitPrice = asset?.kind === "INVESTMENT" || asset?.kind === "PRIVATE_EQUITY";
+
+  const defaultPriceCurrencyRef = useRef<string>(asset?.quoteCcy ?? "");
+  const [pendingDefaultPriceCurrency, setPendingDefaultPriceCurrency] = useState<{
+    fromCurrency: string;
+    toCurrency: string;
+  } | null>(null);
+
   // Reset form when asset changes
   useEffectOnChange(() => {
     if (asset) {
@@ -675,6 +686,8 @@ export function AssetEditSheet({
         defaultUnitPrice: explicitDefaultUnitPrice(asset.metadata),
         ...extractBondSpec(asset.metadata),
       });
+      defaultPriceCurrencyRef.current = asset.quoteCcy ?? "";
+      setPendingDefaultPriceCurrency(null);
     }
   }, [asset, form]);
 
@@ -683,8 +696,57 @@ export function AssetEditSheet({
     if (open) {
       setActiveTab(defaultTab);
       setSymbolValidations({});
+      defaultPriceCurrencyRef.current = asset?.quoteCcy ?? "";
+      setPendingDefaultPriceCurrency(null);
     }
   }, [open, defaultTab, asset?.id]);
+
+  const acknowledgeDefaultPriceCurrency = useCallback(() => {
+    defaultPriceCurrencyRef.current = form.getValues("quoteCcy") || asset?.quoteCcy || "";
+    setPendingDefaultPriceCurrency(null);
+    form.clearErrors("defaultUnitPrice");
+  }, [asset?.quoteCcy, form]);
+
+  const handleQuoteCcyChange = useCallback(
+    (nextCurrency: string) => {
+      form.setValue("quoteCcy", nextCurrency, { shouldDirty: true, shouldValidate: true });
+      if (!supportsDefaultUnitPrice) return;
+      const currentPrice = form.getValues("defaultUnitPrice");
+      if (currentPrice == null) {
+        defaultPriceCurrencyRef.current = nextCurrency;
+        setPendingDefaultPriceCurrency(null);
+        form.clearErrors("defaultUnitPrice");
+        return;
+      }
+      const sourceCurrency = defaultPriceCurrencyRef.current || asset?.quoteCcy || "";
+      const resolution = resolveDefaultUnitPriceCurrencyChange(
+        currentPrice,
+        sourceCurrency,
+        nextCurrency,
+      );
+      if (resolution.status === "converted") {
+        form.setValue("defaultUnitPrice", resolution.value, {
+          shouldDirty: true,
+          shouldValidate: true,
+        });
+        defaultPriceCurrencyRef.current = nextCurrency;
+        setPendingDefaultPriceCurrency(null);
+        form.clearErrors("defaultUnitPrice");
+      } else if (resolution.status === "unchanged") {
+        if (nextCurrency.trim()) {
+          defaultPriceCurrencyRef.current = nextCurrency;
+        }
+        setPendingDefaultPriceCurrency(null);
+        form.clearErrors("defaultUnitPrice");
+      } else {
+        setPendingDefaultPriceCurrency({
+          fromCurrency: sourceCurrency,
+          toCurrency: nextCurrency,
+        });
+      }
+    },
+    [asset?.quoteCcy, form, supportsDefaultUnitPrice],
+  );
 
   const { isDirty, dirtyFields } = form.formState;
   const isDefaultUnitPriceDirty = Boolean(dirtyFields.defaultUnitPrice);
@@ -692,6 +754,22 @@ export function AssetEditSheet({
   const handleSave = useCallback(
     async (values: AssetFormValues) => {
       if (!asset) return;
+
+      if (
+        supportsDefaultUnitPrice &&
+        pendingDefaultPriceCurrency &&
+        values.defaultUnitPrice != null
+      ) {
+        setActiveTab("market-data");
+        form.setError("defaultUnitPrice", {
+          type: "manual",
+          message: t("asset:editSheet.default_unit_price_currency_confirm_error", {
+            from: pendingDefaultPriceCurrency.fromCurrency,
+            to: pendingDefaultPriceCurrency.toCurrency,
+          }),
+        });
+        return;
+      }
 
       const hasInvalidMappings = Object.values(symbolValidations).some((s) => s === "invalid");
       if (hasInvalidMappings) {
@@ -735,9 +813,10 @@ export function AssetEditSheet({
           values.contractMultiplier,
         );
 
+        const defaultUnitPriceDirty =
+          isDefaultUnitPriceDirty || Boolean(form.formState.dirtyFields.defaultUnitPrice);
         const withDefaultPrice =
-          (asset.kind === "INVESTMENT" || asset.kind === "PRIVATE_EQUITY") &&
-          isDefaultUnitPriceDirty
+          supportsDefaultUnitPrice && defaultUnitPriceDirty
             ? applyDefaultUnitPrice(withMultiplier, values.defaultUnitPrice)
             : withMultiplier;
 
@@ -775,7 +854,10 @@ export function AssetEditSheet({
     },
     [
       asset,
+      form,
       isDefaultUnitPriceDirty,
+      pendingDefaultPriceCurrency,
+      supportsDefaultUnitPrice,
       updateAssetProfileMutation,
       onOpenChange,
       symbolValidations,
@@ -795,10 +877,6 @@ export function AssetEditSheet({
       onOpenChange(false);
     }
   };
-
-  // Check if current asset kind is system-managed (shouldn't allow editing)
-  const isSystemManagedKind = asset?.kind === "FX";
-  const supportsDefaultUnitPrice = asset?.kind === "INVESTMENT" || asset?.kind === "PRIVATE_EQUITY";
 
   if (!asset) return null;
 
@@ -986,12 +1064,26 @@ export function AssetEditSheet({
                               <FormControl>
                                 <CurrencyInput
                                   value={field.value}
-                                  onChange={field.onChange}
+                                  onChange={handleQuoteCcyChange}
                                   placeholder={t("asset:editSheet.select_currency")}
                                   valueDisplay="code"
                                   allowCustom
                                 />
                               </FormControl>
+                              {pendingDefaultPriceCurrency && (
+                                <p className="text-warning text-xs">
+                                  {t("asset:editSheet.default_unit_price_currency_review_hint", {
+                                    to: pendingDefaultPriceCurrency.toCurrency,
+                                  })}{" "}
+                                  <button
+                                    type="button"
+                                    className="font-medium underline"
+                                    onClick={() => setActiveTab("market-data")}
+                                  >
+                                    {t("asset:editSheet.review_default_unit_price")}
+                                  </button>
+                                </p>
+                              )}
                               <FormMessage />
                             </FormItem>
                           )}
@@ -1361,7 +1453,10 @@ export function AssetEditSheet({
                                   variant="outline"
                                   size="sm"
                                   className="h-7 px-2 text-xs"
-                                  onClick={() => field.onChange(CASH_EQUIVALENT_DEFAULT_UNIT_PRICE)}
+                                  onClick={() => {
+                                    field.onChange(CASH_EQUIVALENT_DEFAULT_UNIT_PRICE);
+                                    acknowledgeDefaultPriceCurrency();
+                                  }}
                                   data-testid="asset-default-unit-price-set-par"
                                 >
                                   {t("asset:editSheet.use_par_default", {
@@ -1374,7 +1469,10 @@ export function AssetEditSheet({
                                   variant="ghost"
                                   size="sm"
                                   className="h-7 px-2 text-xs"
-                                  onClick={() => field.onChange(null)}
+                                  onClick={() => {
+                                    field.onChange(null);
+                                    acknowledgeDefaultPriceCurrency();
+                                  }}
                                   data-testid="asset-default-unit-price-clear"
                                 >
                                   {t("asset:editSheet.clear_default_unit_price")}
@@ -1386,11 +1484,40 @@ export function AssetEditSheet({
                                 ref={field.ref}
                                 name={field.name}
                                 value={field.value ?? ""}
-                                onValueChange={(value) => field.onChange(value ?? null)}
+                                onValueChange={(value) => {
+                                  field.onChange(value ?? null);
+                                  acknowledgeDefaultPriceCurrency();
+                                }}
                                 placeholder={String(CASH_EQUIVALENT_DEFAULT_UNIT_PRICE)}
                                 data-testid="asset-default-unit-price"
                               />
                             </FormControl>
+                            {pendingDefaultPriceCurrency && field.value != null && (
+                              <div
+                                role="alert"
+                                data-testid="default-unit-price-currency-warning"
+                                className="border-warning-subtle-border bg-warning-subtle text-warning-subtle-foreground flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+                              >
+                                <p className="min-w-0 flex-1">
+                                  {t("asset:editSheet.default_unit_price_currency_confirm_notice", {
+                                    from: pendingDefaultPriceCurrency.fromCurrency,
+                                    to: pendingDefaultPriceCurrency.toCurrency,
+                                  })}
+                                </p>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 shrink-0 px-2 text-xs"
+                                  onClick={acknowledgeDefaultPriceCurrency}
+                                  data-testid="default-unit-price-confirm-currency"
+                                >
+                                  {t("asset:editSheet.confirm_default_unit_price_currency", {
+                                    currency: pendingDefaultPriceCurrency.toCurrency,
+                                  })}
+                                </Button>
+                              </div>
+                            )}
                             <p className="text-muted-foreground text-xs">
                               {t("asset:editSheet.default_unit_price_hint")}
                             </p>
@@ -1595,6 +1722,8 @@ export function AssetEditSheet({
                 variant="destructive"
                 onClick={() => {
                   form.reset();
+                  defaultPriceCurrencyRef.current = asset.quoteCcy ?? "";
+                  setPendingDefaultPriceCurrency(null);
                   setShowDiscardDialog(false);
                   onOpenChange(false);
                 }}

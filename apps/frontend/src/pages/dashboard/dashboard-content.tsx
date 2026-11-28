@@ -9,16 +9,22 @@ import { useHoldings } from "@/hooks/use-holdings";
 import { HoldingsScopeNotice } from "@/components/holdings-scope-notice";
 import { useValuationHistory } from "@/hooks/use-valuation-history";
 import { HoldingType, isAlternativeAssetKind } from "@/lib/constants";
-import { performancePeriodPnl, performanceSummaryReturn } from "@/lib/performance";
+import {
+  hasDefaultUnitPriceWarning,
+  performancePeriodPnl,
+  performanceSummaryReturn,
+} from "@/lib/performance";
 import { QueryKeys } from "@/lib/query-keys";
 import { useSettingsContext } from "@/lib/settings-provider";
 import { PortfolioUpdateTrigger } from "@/pages/dashboard/portfolio-update-trigger";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { TimePeriod as UITimePeriod } from "@wealthfolio/ui";
 import { GainAmount, GainPercent, IntervalSelector } from "@wealthfolio/ui";
+import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import { SpendingDatePicker } from "@/features/spending/components/spending-date-picker";
 import { PeriodNavigation } from "@/features/spending/components/period-navigation";
 import { Skeleton } from "@wealthfolio/ui/components/ui/skeleton";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@wealthfolio/ui/components/ui/tooltip";
 import { format } from "date-fns";
 import { useMemo } from "react";
 import { HealthStatusIndicator } from "@/components/health-status-icon";
@@ -153,6 +159,9 @@ export function DashboardContent({
     hasIncompleteHistory;
   const gainLossAmount = hasIncompletePeriod ? null : performancePeriodPnl(portfolioPerformance);
   const simpleReturn = hasIncompletePeriod ? null : performanceSummaryReturn(portfolioPerformance);
+  const hasDefaultUnitPriceEstimate =
+    (gainLossAmount != null || simpleReturn != null) &&
+    hasDefaultUnitPriceWarning(portfolioPerformance);
   const isCurrentValuationUnavailable =
     !isCurrentValuationLoading &&
     (!isValuationComplete(portfolioCurrentValuation?.summary.valueStatus) ||
@@ -271,6 +280,26 @@ export function DashboardContent({
               <span className="text-muted-foreground text-sm font-light">
                 {t("common:periodReturn", { period: period.label })}
               </span>
+            )}
+            {!isPortfolioPerformanceLoading && hasDefaultUnitPriceEstimate && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      data-testid="dashboard-default-price-estimate"
+                      aria-label={t("dashboard:default_price_estimate_notice")}
+                      className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs font-medium"
+                    >
+                      <Icons.Info className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t("dashboard:default_price_estimate_badge")}</span>
+                    </button>
+                  }
+                />
+                <TooltipContent className="max-w-xs text-xs">
+                  {t("dashboard:default_price_estimate_notice")}
+                </TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>

@@ -110,5 +110,7 @@
     "unavailable": "所选投资组合已不可用。正在显示所有账户。",
     "load_error": "无法加载所选投资组合。",
     "empty": "此投资组合中没有可显示的账户。"
-  }
+  },
+  "default_price_estimate_badge": "使用默认价格",
+  "default_price_estimate_notice": "包含因缺少历史报价而使用资产默认单位价格的估值；收益率可能反映假设价格与实际报价之间的切换。"
 }

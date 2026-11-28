@@ -381,7 +381,12 @@
     "symbol_mapping": "ربط الرموز",
     "symbol_mapping_hint": "استخدم رمز تداول مختلفًا لمزودين محددين إذا لم يعمل الرمز الافتراضي.",
     "unknown": "غير معروف",
-    "using_symbol_for_all": "يتم استخدام \"{{symbol}}\" لجميع المزودين."
+    "using_symbol_for_all": "يتم استخدام \"{{symbol}}\" لجميع المزودين.",
+    "default_unit_price_currency_confirm_notice": "تم تغيير العملة من {{from}} إلى {{to}}. يرجى تأكيد أو تحديث سعر الوحدة الافتراضي هذا قبل الحفظ.",
+    "default_unit_price_currency_confirm_error": "تم إدخال سعر الوحدة الافتراضي بعملة {{from}}. يرجى تأكيده أو تحديثه أو مسحه لعملة {{to}} قبل الحفظ.",
+    "confirm_default_unit_price_currency": "الإبقاء بعملة {{currency}}",
+    "default_unit_price_currency_review_hint": "يحتاج سعر الوحدة الافتراضي إلى مراجعة لعملة {{to}}.",
+    "review_default_unit_price": "مراجعة"
   },
   "historyCard": {
     "activity_markers_suffix": "علامات النشاط وخط متوسط التكلفة",

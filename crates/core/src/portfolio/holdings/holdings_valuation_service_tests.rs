@@ -598,7 +598,8 @@ pub(crate) mod tests {
             weight: Some(dec!(0.0)),
             as_of_date: NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(), // Placeholder
             market_value: MonetaryValue::unavailable(),               // To be calculated
-            price: None,                                              // To be calculated
+            cost_basis_from_default_unit_price: false,
+            price: None, // To be calculated
             purchase_price: None,
             translate_observed_basis: true,
             fx_rate: None,             // To be calculated

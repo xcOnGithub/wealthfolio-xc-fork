@@ -322,7 +322,12 @@
       "bond": "Anleihe",
       "option": "Option",
       "metal": "Metall (Rohstoff)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "Währung wurde von {{from}} auf {{to}} geändert. Bestätigen oder aktualisieren Sie diesen Standard-Stückpreis vor dem Speichern.",
+    "default_unit_price_currency_confirm_error": "Der Standard-Stückpreis wurde in {{from}} eingegeben. Bestätigen, aktualisieren oder löschen Sie ihn für {{to}} vor dem Speichern.",
+    "confirm_default_unit_price_currency": "In {{currency}} beibehalten",
+    "default_unit_price_currency_review_hint": "Standard-Stückpreis muss für {{to}} überprüft werden.",
+    "review_default_unit_price": "Prüfen"
   },
   "assetForm": {
     "symbol": "Symbol",

@@ -322,7 +322,12 @@
       "bond": "债券",
       "option": "期权",
       "metal": "金属（商品）"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "货币已从 {{from}} 更改为 {{to}}。请在保存前确认或更新此默认单位价格。",
+    "default_unit_price_currency_confirm_error": "默认单位价格按 {{from}} 输入。请在保存前针对 {{to}} 确认、更新或清除该价格。",
+    "confirm_default_unit_price_currency": "保留为 {{currency}}",
+    "default_unit_price_currency_review_hint": "需要针对 {{to}} 确认默认单位价格。",
+    "review_default_unit_price": "查看"
   },
   "assetForm": {
     "symbol": "代码",

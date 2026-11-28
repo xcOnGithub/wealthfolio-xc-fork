@@ -322,7 +322,12 @@
       "bond": "Título",
       "option": "Opção",
       "metal": "Metal (Commodity)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "A moeda mudou de {{from}} para {{to}}. Confirme ou atualize este preço unitário padrão antes de salvar.",
+    "default_unit_price_currency_confirm_error": "O preço unitário padrão foi informado em {{from}}. Confirme, atualize ou limpe para {{to}} antes de salvar.",
+    "confirm_default_unit_price_currency": "Manter em {{currency}}",
+    "default_unit_price_currency_review_hint": "O preço unitário padrão precisa de revisão para {{to}}.",
+    "review_default_unit_price": "Revisar"
   },
   "assetForm": {
     "symbol": "Símbolo",

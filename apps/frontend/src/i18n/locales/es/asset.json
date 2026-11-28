@@ -322,7 +322,12 @@
       "bond": "Bono",
       "option": "Opción",
       "metal": "Metal (Materia prima)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "La divisa cambió de {{from}} a {{to}}. Confirma o actualiza este precio unitario predeterminado antes de guardar.",
+    "default_unit_price_currency_confirm_error": "El precio unitario predeterminado se introdujo en {{from}}. Confírmalo, actualízalo o bórralo para {{to}} antes de guardar.",
+    "confirm_default_unit_price_currency": "Mantener en {{currency}}",
+    "default_unit_price_currency_review_hint": "El precio unitario predeterminado requiere revisión para {{to}}.",
+    "review_default_unit_price": "Revisar"
   },
   "assetForm": {
     "symbol": "Símbolo",

@@ -1993,6 +1993,7 @@ impl ProjectionStoreTrait for InMemoryProjectionStore {
             daily_statements: HashMap::new(),
             observed_snapshot_history: HashMap::new(),
             provider_trade_dates: HashMap::new(),
+            default_unit_price_basis_positions: HashMap::new(),
             base_currency,
             timezone,
         })

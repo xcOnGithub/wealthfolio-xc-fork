@@ -39,6 +39,10 @@ pub struct HoldingsRead {
     pub provider_trade_dates: HashMap<String, crate::portfolio::statements::ProviderTradeHistory>,
     pub base_currency: String,
     pub timezone: String,
+    /// Positions whose `BasisStatus::Unknown` cost basis was synthesized from
+    /// `metadata.defaultUnitPrice` during `carry_observed_splits`, keyed by
+    /// `account_id -> asset_id`.
+    pub default_unit_price_basis_positions: HashMap<String, HashSet<String>>,
 }
 
 /// Pending reason of an account with no calculated holdings to show yet.
@@ -124,6 +128,7 @@ impl HoldingsRead {
                     wealthfolio_portfolio_engine::SplitRow::from_raw(&raw, &timezone)
                 }),
         );
+        self.default_unit_price_basis_positions.clear();
         for (id, snapshot) in &mut self.snapshots {
             if self
                 .accounts
@@ -148,12 +153,35 @@ impl HoldingsRead {
                         provider_trades,
                     );
                 }
+                let unknown_before: HashSet<String> = snapshot
+                    .positions
+                    .values()
+                    .filter(|pos| {
+                        pos.basis_status()
+                            == crate::portfolio::economic_events::BasisStatus::Unknown
+                    })
+                    .map(|pos| pos.asset_id.clone())
+                    .collect();
                 crate::portfolio::snapshot::apply_default_unit_price_basis_to_snapshot_with_splits(
                     snapshot,
                     &self.assets,
                     &splits,
                     self.day,
                 );
+                let filled_by_default: HashSet<String> = snapshot
+                    .positions
+                    .values()
+                    .filter(|pos| {
+                        unknown_before.contains(&pos.asset_id)
+                            && pos.basis_status()
+                                == crate::portfolio::economic_events::BasisStatus::Complete
+                    })
+                    .map(|pos| pos.asset_id.clone())
+                    .collect();
+                if !filled_by_default.is_empty() {
+                    self.default_unit_price_basis_positions
+                        .insert(id.clone(), filled_by_default);
+                }
                 crate::portfolio::snapshot::snapshot_service::carry_snapshot_splits(
                     snapshot, &splits, self.day,
                 )?;

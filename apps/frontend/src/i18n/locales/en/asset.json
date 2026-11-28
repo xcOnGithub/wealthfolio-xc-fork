@@ -322,7 +322,12 @@
       "bond": "Bond",
       "option": "Option",
       "metal": "Metal (Commodity)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "Currency changed from {{from}} to {{to}}. Confirm or update this default unit price before saving.",
+    "default_unit_price_currency_confirm_error": "Default unit price was entered in {{from}}. Confirm, update, or clear it for {{to}} before saving.",
+    "confirm_default_unit_price_currency": "Keep in {{currency}}",
+    "default_unit_price_currency_review_hint": "Default unit price needs review for {{to}}.",
+    "review_default_unit_price": "Review"
   },
   "assetForm": {
     "symbol": "Symbol",

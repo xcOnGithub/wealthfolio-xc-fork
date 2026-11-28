@@ -902,6 +902,8 @@ export interface Holding {
   fxRate?: number | null;
   marketValue: MonetaryValue;
   costBasis?: MonetaryValue | null;
+  /** True when costBasis was synthesized from metadata.defaultUnitPrice rather than recorded. */
+  costBasisFromDefaultUnitPrice?: boolean;
   price?: number | null;
   unrealizedGain?: MonetaryValue | null;
   unrealizedGainPct?: number | null;

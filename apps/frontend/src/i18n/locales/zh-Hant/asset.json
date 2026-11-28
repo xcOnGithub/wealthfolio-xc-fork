@@ -322,7 +322,12 @@
       "bond": "債券",
       "option": "選擇權",
       "metal": "金屬（商品）"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "貨幣已從 {{from}} 變更為 {{to}}。請在儲存前確認或更新此預設單位價格。",
+    "default_unit_price_currency_confirm_error": "預設單位價格以 {{from}} 輸入。請在儲存前針對 {{to}} 確認、更新或清除該價格。",
+    "confirm_default_unit_price_currency": "保留為 {{currency}}",
+    "default_unit_price_currency_review_hint": "需要針對 {{to}} 確認預設單位價格。",
+    "review_default_unit_price": "檢視"
   },
   "assetForm": {
     "symbol": "代號",

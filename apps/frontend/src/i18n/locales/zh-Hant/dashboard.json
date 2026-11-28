@@ -112,5 +112,7 @@
     "unavailable": "所選投資組合已無法使用。正在顯示所有帳戶。",
     "load_error": "無法載入所選投資組合。",
     "empty": "此投資組合中沒有可顯示的帳戶。"
-  }
+  },
+  "default_price_estimate_badge": "使用預設價格",
+  "default_price_estimate_notice": "包含因缺少歷史報價而使用資產預設單位價格的估值；報酬率可能反映假設價格與實際報價之間的切換。"
 }

@@ -687,6 +687,10 @@ impl HoldingsService {
                 fx_rate: None,
                 market_value: MonetaryValue::unavailable(),
                 cost_basis: snapshot_pos.known_cost_basis().map(|_| basis),
+                cost_basis_from_default_unit_price: captured
+                    .default_unit_price_basis_positions
+                    .get(account_id)
+                    .is_some_and(|assets| assets.contains(&snapshot_pos.asset_id)),
                 price: None,
                 purchase_price: asset_info.purchase_price,
                 unrealized_gain: None,
@@ -751,6 +755,7 @@ impl HoldingsService {
                     Some(amount),
                     super::holdings_accounting::recorded(Some(amount), currency, base_currency),
                 )),
+                cost_basis_from_default_unit_price: false,
                 price: Some(dec!(1.0)),
                 purchase_price: None,
                 unrealized_gain: Some(MonetaryValue::zero()),
@@ -859,8 +864,11 @@ fn merge_holdings(all_holdings: Vec<Holding>, aggregated_account_id: &str) -> Re
                     && acc.holding_type == HoldingType::Security
                     && (acc.cost_basis.is_none() || holding.cost_basis.is_none());
                 add_optional_monetary(&mut acc.cost_basis, &holding.cost_basis);
+                acc.cost_basis_from_default_unit_price |=
+                    holding.cost_basis_from_default_unit_price;
                 if unknown_basis {
                     acc.cost_basis = None;
+                    acc.cost_basis_from_default_unit_price = false;
                 }
                 add_optional_monetary(&mut acc.unrealized_gain, &holding.unrealized_gain);
                 add_optional_monetary(&mut acc.realized_gain, &holding.realized_gain);
@@ -1440,11 +1448,10 @@ impl HoldingsServiceTrait for HoldingsService {
             HashMap::new()
         };
 
-        let mut effective_snapshot = snapshot.clone();
-        snapshot::apply_default_unit_price_basis_to_snapshot(&mut effective_snapshot, &assets_map);
-
-        // Convert positions to holdings
-        for position in effective_snapshot.positions.values() {
+        // Convert positions to holdings without synthesizing default-unit-price basis:
+        // callers of get_snapshot_by_date edit or re-save the recorded snapshot, so
+        // positions saved with unknown basis must remain None.
+        for position in snapshot.positions.values() {
             if position.quantity == Decimal::ZERO {
                 continue;
             }
@@ -1493,9 +1500,7 @@ impl HoldingsServiceTrait for HoldingsService {
                 quantity: position.quantity,
                 open_date: Some(position.inception_date),
                 lots: None,
-                contract_multiplier: if effective_snapshot.source
-                    == snapshot::SnapshotSource::Calculated
-                {
+                contract_multiplier: if snapshot.source == snapshot::SnapshotSource::Calculated {
                     position.contract_multiplier
                 } else {
                     asset.contract_multiplier()
@@ -1508,9 +1513,10 @@ impl HoldingsServiceTrait for HoldingsService {
                 cost_basis: position.known_cost_basis().map(|local| {
                     MonetaryValue::new(
                         Some(local),
-                        snapshot_cost(position, &effective_snapshot, base_currency),
+                        snapshot_cost(position, snapshot, base_currency),
                     )
                 }),
+                cost_basis_from_default_unit_price: false,
                 price: None,
                 purchase_price,
                 unrealized_gain: None,
@@ -1563,6 +1569,7 @@ impl HoldingsServiceTrait for HoldingsService {
                     Some(amount),
                     super::holdings_accounting::recorded(Some(amount), currency, base_currency),
                 )),
+                cost_basis_from_default_unit_price: false,
                 price: Some(Decimal::ONE),
                 purchase_price: None,
                 unrealized_gain: None,
@@ -6511,6 +6518,7 @@ mod tests {
             fx_rate: Some(dec!(0.01)),
             market_value: MonetaryValue::new(dec!(3090), dec!(30.9)),
             cost_basis: Some(MonetaryValue::new(dec!(3000), dec!(30))),
+            cost_basis_from_default_unit_price: false,
             price: Some(dec!(3090)),
             purchase_price: None,
             unrealized_gain: Some(MonetaryValue::new(dec!(90), dec!(0.9))),
@@ -6611,6 +6619,7 @@ mod tests {
             fx_rate: Some(dec!(0.01)),
             market_value: MonetaryValue::new(dec!(1000), dec!(10)),
             cost_basis: Some(MonetaryValue::new(dec!(1000), dec!(10))),
+            cost_basis_from_default_unit_price: false,
             price: Some(dec!(1)),
             purchase_price: None,
             unrealized_gain: Some(MonetaryValue::zero()),
@@ -6934,10 +6943,8 @@ mod tests {
             .unwrap();
         assert_eq!(from_snap.len(), 1);
         assert_eq!(from_snap[0].contract_multiplier, dec!(100));
-        assert_eq!(
-            from_snap[0].cost_basis.as_ref().and_then(|c| c.local),
-            Some(dec!(1000))
-        );
+        assert!(from_snap[0].cost_basis.is_none());
+        assert!(!from_snap[0].cost_basis_from_default_unit_price);
 
         let live = service.get_holdings("acc-opt", "USD").await.unwrap();
         let opt_live = live
@@ -6949,6 +6956,7 @@ mod tests {
             opt_live.cost_basis.as_ref().and_then(|c| c.local),
             Some(dec!(1000))
         );
+        assert!(opt_live.cost_basis_from_default_unit_price);
         assert_eq!(opt_live.market_value.local, Some(dec!(1000)));
         assert_eq!(
             opt_live.unrealized_gain.as_ref().and_then(|g| g.local),

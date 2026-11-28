@@ -117,5 +117,7 @@
     "unavailable": "La cartera seleccionada ya no está disponible. Se muestran todas las cuentas.",
     "load_error": "No se pudo cargar la cartera seleccionada.",
     "empty": "No hay cuentas para mostrar en esta cartera."
-  }
+  },
+  "default_price_estimate_badge": "Usa precio predeterminado",
+  "default_price_estimate_notice": "Incluye valoraciones que usan el precio unitario predeterminado de un activo por falta de cotización histórica; los rendimientos pueden reflejar el cambio entre precios asumidos y observados."
 }

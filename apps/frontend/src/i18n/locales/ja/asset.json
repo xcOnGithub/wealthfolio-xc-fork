@@ -322,7 +322,12 @@
       "bond": "債券",
       "option": "オプション",
       "metal": "金属(コモディティ)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "通貨が {{from}} から {{to}} に変更されました。保存前にこのデフォルト単価を確認または更新してください。",
+    "default_unit_price_currency_confirm_error": "デフォルト単価は {{from}} で入力されています。保存前に {{to}} 用に確認、更新、またはクリアしてください。",
+    "confirm_default_unit_price_currency": "{{currency}} のまま維持",
+    "default_unit_price_currency_review_hint": "{{to}} 向けにデフォルト単価の確認が必要です。",
+    "review_default_unit_price": "確認"
   },
   "assetForm": {
     "symbol": "銘柄コード",

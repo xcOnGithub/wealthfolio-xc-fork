@@ -322,7 +322,12 @@
       "bond": "채권",
       "option": "옵션",
       "metal": "귀금속 (원자재)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "통화가 {{from}}에서 {{to}}(으)로 변경되었습니다. 저장하기 전에 이 기본 단가를 확인하거나 수정하세요.",
+    "default_unit_price_currency_confirm_error": "기본 단가가 {{from}} 기준으로 입력되었습니다. 저장하기 전에 {{to}} 기준으로 확인, 수정 또는 삭제하세요.",
+    "confirm_default_unit_price_currency": "{{currency}} 기준 유지",
+    "default_unit_price_currency_review_hint": "{{to}} 기준으로 기본 단가 확인이 필요합니다.",
+    "review_default_unit_price": "확인"
   },
   "assetForm": {
     "symbol": "심볼",

@@ -389,6 +389,80 @@ describe("DashboardContent", () => {
 
     expect(screen.getByTestId("portfolio-notices")).toHaveTextContent("[]");
     expect(screen.queryByText(/backend performance warning/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dashboard-default-price-estimate")).not.toBeInTheDocument();
+  });
+
+  it("surfaces an estimate indicator beside dashboard returns when valuations used a default unit price", () => {
+    mockCurrentValuation(102);
+    mockUseHoldings.mockReturnValue({
+      holdings: [],
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useHoldings>);
+    mockUseValuationHistory.mockReturnValue({
+      valuationHistory: [
+        { valuationDate: "2026-03-01", totalValueBase: 100, netContributionBase: 100 },
+        { valuationDate: "2026-06-01", totalValueBase: 102, netContributionBase: 100 },
+      ],
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useValuationHistory>);
+    mockUseQuery.mockReturnValue({
+      isLoading: false,
+      data: {
+        scope: { id: "all", currency: "USD" },
+        period: { startDate: "2026-03-01", endDate: "2026-06-01" },
+        mode: "twr",
+        returns: { twr: 0.02, cumulativeTwr: 0.02, annualizedTwr: 0.02, irr: null },
+        summary: {
+          amount: 2,
+          amountStatus: "complete",
+          percent: 0.02,
+          percentStatus: "complete",
+          percentMethod: "twr",
+          basisStatus: "complete",
+          quality: "partial",
+          reasons: [
+            "Some valuation rows used an asset's default unit price because no historical quote was available; returns may reflect the transition between assumed and observed prices.",
+          ],
+        },
+        attribution: {
+          contributions: 0,
+          distributions: 0,
+          income: 0,
+          realizedPnl: 0,
+          unrealizedPnlChange: 2,
+          fxEffect: 0,
+          fees: 0,
+          taxes: 0,
+          residual: 0,
+        },
+        risk: {
+          volatility: null,
+          maxDrawdown: null,
+          peakDate: null,
+          troughDate: null,
+          recoveryDate: null,
+          drawdownDurationDays: null,
+        },
+        dataQuality: {
+          status: "partial",
+          warnings: [
+            "Some valuation rows used an asset's default unit price because no historical quote was available; returns may reflect the transition between assumed and observed prices.",
+          ],
+          notApplicableReasons: [],
+        },
+        series: [],
+      },
+    } as unknown as ReturnType<typeof useQuery>);
+
+    render(<DashboardContent />);
+
+    expect(screen.getByText("gain-amount:2")).toBeInTheDocument();
+    expect(screen.getByText("gain-percent:0.02")).toBeInTheDocument();
+    const indicator = screen.getByTestId("dashboard-default-price-estimate");
+    expect(indicator).toBeInTheDocument();
+    expect(indicator).toHaveAccessibleName(/default unit price/i);
   });
 
   it("uses scoped current valuation for the dashboard headline", () => {
