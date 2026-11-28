@@ -466,7 +466,9 @@ describe("DashboardContent", () => {
     expect(screen.queryByText(/default unit price/i)).not.toBeInTheDocument();
 
     await user.click(indicator);
-    expect(await screen.findByText(/default unit price/i)).toBeVisible();
+    const dialog = await screen.findByRole("dialog", { name: /uses default price/i });
+    expect(dialog).toBeVisible();
+    expect(dialog).toHaveAccessibleDescription(/default unit price/i);
   });
 
   it("uses scoped current valuation for the dashboard headline", () => {

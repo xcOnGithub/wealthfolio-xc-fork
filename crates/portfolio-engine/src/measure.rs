@@ -292,6 +292,11 @@ pub fn measure_account(
     let holdings = inputs.tracking(account) == TrackingMode::Holdings;
     let baseline =
         inputs.attribution_baseline(holdings, window.start, std::slice::from_ref(account));
+    let has_default_unit_price_flow = has_default_unit_price_external_flow(
+        &inputs.effects,
+        std::slice::from_ref(account),
+        &history,
+    );
     let mut result = performance_core(
         &history,
         holdings,
@@ -300,6 +305,7 @@ pub fn measure_account(
         include_series,
         profile,
         inputs.account_is_base(account),
+        has_default_unit_price_flow,
         inputs.base(),
     );
     result.scope = account.as_str().to_string();
@@ -391,6 +397,8 @@ pub fn measure_scope(
     }
 
     let baseline = inputs.attribution_baseline(has_holdings, window.start, scope);
+    let has_default_unit_price_flow =
+        has_default_unit_price_external_flow(&inputs.effects, scope, &history);
     let mut result = performance_core(
         &history,
         has_holdings,
@@ -399,6 +407,7 @@ pub fn measure_scope(
         include_series,
         profile,
         true,
+        has_default_unit_price_flow,
         base,
     );
     result.scope = scope_id.to_string();
@@ -418,6 +427,44 @@ pub fn measure_scope(
     Ok(result)
 }
 
+/// Whether any non-holdings external flow inside the measured return window
+/// (`history[1..]`) was priced with an asset's `defaultUnitPrice` fallback,
+/// including days where `FlowSource::combine` merged it into `Mixed`.
+fn has_default_unit_price_external_flow(
+    effects: &Effects,
+    scope: &[AccountId],
+    history: &[DailyValuation],
+) -> bool {
+    let (Some(first), Some(last)) = (history.first(), history.last()) else {
+        return false;
+    };
+    let start = first.date;
+    let end = last.date;
+    effects.events.iter().any(|event| {
+        if event.date <= start || event.date > end || !scope.contains(&event.account) {
+            return false;
+        }
+        if effects
+            .account(&event.account)
+            .is_some_and(|account| account.tracking == TrackingMode::Holdings)
+        {
+            return false;
+        }
+        let Some(flow) = event.flow else {
+            return false;
+        };
+        if flow.source != FlowSource::DefaultUnitPriceFallback || flow.amount.is_zero() {
+            return false;
+        }
+        if let Boundary::Internal { counterparty } = &event.boundary {
+            if scope.contains(counterparty) {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 // ------------------------------------------------------------ core math
 
 /// Legacy `compute_account_performance_with_flow_basis` (base currency).
@@ -430,6 +477,7 @@ fn performance_core(
     include_series: bool,
     profile: MeasureProfile,
     account_is_base: bool,
+    has_default_unit_price_flow: bool,
     currency: &Currency,
 ) -> PerformanceResult {
     debug_assert!(history.len() >= 2);
@@ -663,6 +711,11 @@ fn performance_core(
 
     let mut warnings = flow_quality_warnings(&flows);
     if history.iter().any(|day| day.uses_default_unit_price)
+        || has_default_unit_price_flow
+        || flows.iter().any(|flow| {
+            flow.source == FlowSource::DefaultUnitPriceFallback
+                && !(flow.inflow.is_zero() && flow.outflow.is_zero())
+        })
         || (holdings && start_opt.is_none() && end_point.uses_default_unit_price_basis)
     {
         warnings.push(QualityNote::DefaultUnitPriceFallback);
@@ -2472,6 +2525,11 @@ fn mixed_scope_performance(
                 holdings_return(start_point, end_point, &flows, is_all_time)
             };
             if history.iter().any(|day| day.uses_default_unit_price)
+                || (!is_all_time
+                    && flows.iter().any(|flow| {
+                        flow.source == FlowSource::DefaultUnitPriceFallback
+                            && !(flow.inflow.is_zero() && flow.outflow.is_zero())
+                    }))
                 || (is_all_time && end_point.uses_default_unit_price_basis)
             {
                 warnings.push(QualityNote::DefaultUnitPriceFallback);
@@ -2509,6 +2567,11 @@ fn mixed_scope_performance(
                 window.start,
                 std::slice::from_ref(&component.account),
             );
+            let has_default_unit_price_flow = has_default_unit_price_external_flow(
+                &inputs.effects,
+                std::slice::from_ref(&component.account),
+                history,
+            );
             let mut component_result = performance_core(
                 history,
                 false,
@@ -2517,6 +2580,7 @@ fn mixed_scope_performance(
                 false,
                 component_profile,
                 inputs.account_is_base(&component.account),
+                has_default_unit_price_flow,
                 base,
             );
             component_result.scope = component.account.as_str().to_string();
@@ -3044,6 +3108,7 @@ mod tests {
                 false,
                 MeasureProfile::Full,
                 true,
+                false,
                 &currency,
             )
             .risk
@@ -3120,6 +3185,7 @@ mod tests {
             false,
             MeasureProfile::Full,
             true,
+            false,
             &currency,
         )
     }
@@ -3171,6 +3237,7 @@ mod tests {
             false,
             MeasureProfile::Dashboard,
             true,
+            false,
             &currency,
         );
         apply_dashboard_amount(&mut dashboard, &[day1.clone(), day2.clone()], false);
@@ -3197,6 +3264,7 @@ mod tests {
             false,
             MeasureProfile::Dashboard,
             true,
+            false,
             &currency,
         );
         apply_dashboard_amount(&mut observed_only, &[day2, day3], false);
@@ -3237,6 +3305,7 @@ mod tests {
             false,
             MeasureProfile::Dashboard,
             true,
+            false,
             &currency,
         );
         apply_dashboard_amount(&mut all_time, &[day1.clone(), day2.clone()], true);
@@ -3262,6 +3331,7 @@ mod tests {
             false,
             MeasureProfile::Dashboard,
             true,
+            false,
             &currency,
         );
         apply_dashboard_amount(&mut windowed, &[day1, day2], true);

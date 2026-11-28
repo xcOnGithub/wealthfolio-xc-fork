@@ -2551,4 +2551,241 @@ mod tests {
             .reasons
             .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
     }
+
+    #[test]
+    fn value_to_measure_flags_default_unit_price_used_only_for_transfer_flows() {
+        let open_day = d(2026, 11, 10);
+        let transfer_day = d(2026, 11, 11);
+        let cash_only_day = d(2026, 11, 12);
+        let ts = |day: NaiveDate, hour: u32| day.and_hms_opt(hour, 0, 0).unwrap().and_utc();
+
+        let make_facts = |include_same_day_deposit: bool| {
+            let mut activities = vec![
+                RawActivity {
+                    id: "dep-open".into(),
+                    account_id: "acct".into(),
+                    asset_id: None,
+                    activity_type: "DEPOSIT".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(open_day, 12),
+                    created_at: ts(open_day, 12),
+                    quantity: None,
+                    unit_price: None,
+                    amount: Some(dec!(500)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(open_day, 12),
+                },
+                RawActivity {
+                    id: "txf-in-1".into(),
+                    account_id: "acct".into(),
+                    asset_id: Some("mmf".into()),
+                    activity_type: "TRANSFER_IN".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day, 10),
+                    created_at: ts(transfer_day, 10),
+                    quantity: Some(dec!(100)),
+                    unit_price: None,
+                    amount: None,
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: Some(true),
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day, 10),
+                },
+                RawActivity {
+                    id: "sell-same-day".into(),
+                    account_id: "acct".into(),
+                    asset_id: Some("mmf".into()),
+                    activity_type: "SELL".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day, 15),
+                    created_at: ts(transfer_day, 15),
+                    quantity: Some(dec!(100)),
+                    unit_price: Some(dec!(1.20)),
+                    amount: Some(dec!(120)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day, 15),
+                },
+            ];
+            if include_same_day_deposit {
+                activities.push(RawActivity {
+                    id: "dep-same-day".into(),
+                    account_id: "acct".into(),
+                    asset_id: None,
+                    activity_type: "DEPOSIT".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day, 16),
+                    created_at: ts(transfer_day, 16),
+                    quantity: None,
+                    unit_price: None,
+                    amount: Some(dec!(50)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day, 16),
+                });
+            }
+            RawFacts {
+                policy: Policy::new(
+                    Currency::parse("USD").unwrap(),
+                    chrono_tz::UTC,
+                    cash_only_day,
+                ),
+                accounts: vec![RawAccount {
+                    id: "acct".into(),
+                    currency: "USD".into(),
+                    tracking_mode: "TRANSACTIONS".into(),
+                    account_type: "SECURITIES".into(),
+                    cost_basis_method: None,
+                    is_archived: false,
+                }],
+                assets: vec![RawAsset {
+                    id: "mmf".into(),
+                    quote_currency: "USD".into(),
+                    kind: "INVESTMENT".into(),
+                    instrument_type: None,
+                    contract_multiplier: None,
+                    alternative: false,
+                    default_unit_price: Some(dec!(1)),
+                }],
+                activities,
+                quotes: vec![],
+                fx_rates: vec![],
+                observed_snapshots: vec![],
+            }
+        };
+
+        for (include_same_day_deposit, expected_flow_source) in [
+            (false, FlowSource::DefaultUnitPriceFallback),
+            (true, FlowSource::Mixed),
+        ] {
+            let engine = crate::Engine::new(make_facts(include_same_day_deposit)).unwrap();
+            let range = DateRange {
+                start: open_day,
+                end: cash_only_day,
+            };
+            let resolved = engine.resolved();
+            let bundle =
+                project(resolved.ledger, resolved.facts, &resolved.fx(), None, range).unwrap();
+            let series = value(&ValueInputs {
+                resolved,
+                bundle: &bundle,
+                lots: None,
+            });
+
+            let acct = &series[&AccountId::new("acct")];
+            // Position is sold flat on transfer_day, so no closing valuation row uses default price.
+            assert!(acct.days.iter().all(|day| !day.uses_default_unit_price));
+            assert_eq!(acct.days[1].flow.source, expected_flow_source);
+
+            let rejected = BTreeSet::new();
+            let inputs = engine.measure_inputs(
+                &series,
+                &[],
+                &bundle.disposals,
+                &rejected,
+                crate::MeasureProfile::Dashboard,
+            );
+
+            // Period including the transfer flow reports the $20 gain AND flags DefaultUnitPriceFallback.
+            let perf = crate::measure_account(
+                &inputs,
+                &AccountId::new("acct"),
+                crate::Window {
+                    start: Some(open_day),
+                    end: Some(transfer_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(perf.summary.amount, Some(dec!(20)));
+            assert_eq!(
+                perf.data_quality.status,
+                crate::model::QualityStatus::Partial
+            );
+            assert!(perf
+                .data_quality
+                .warnings
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+            assert!(perf
+                .summary
+                .reasons
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+
+            // Scoped read over the same account also flags DefaultUnitPriceFallback.
+            let scoped = crate::measure_scope(
+                &inputs,
+                "all",
+                &[AccountId::new("acct")],
+                crate::Window {
+                    start: Some(open_day),
+                    end: Some(transfer_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(scoped.summary.amount, Some(dec!(20)));
+            assert!(scoped
+                .data_quality
+                .warnings
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+            assert!(scoped
+                .summary
+                .reasons
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+
+            // Later cash-only window (transfer_day close -> cash_only_day close) does NOT depend
+            // on the transfer flow and stays Ok without DefaultUnitPriceFallback.
+            let later = crate::measure_account(
+                &inputs,
+                &AccountId::new("acct"),
+                crate::Window {
+                    start: Some(transfer_day),
+                    end: Some(cash_only_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(later.summary.amount, Some(dec!(0)));
+            assert_eq!(later.data_quality.status, crate::model::QualityStatus::Ok);
+            assert!(!later
+                .data_quality
+                .warnings
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+        }
+    }
 }

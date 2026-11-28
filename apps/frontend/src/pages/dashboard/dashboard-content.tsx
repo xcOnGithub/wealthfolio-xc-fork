@@ -24,7 +24,13 @@ import { Icons } from "@wealthfolio/ui/components/ui/icons";
 import { SpendingDatePicker } from "@/features/spending/components/spending-date-picker";
 import { PeriodNavigation } from "@/features/spending/components/period-navigation";
 import { Skeleton } from "@wealthfolio/ui/components/ui/skeleton";
-import { Popover, PopoverContent, PopoverTrigger } from "@wealthfolio/ui/components/ui/popover";
+import {
+  Popover,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@wealthfolio/ui/components/ui/popover";
 import { format } from "date-fns";
 import { useMemo } from "react";
 import { HealthStatusIndicator } from "@/components/health-status-icon";
@@ -288,7 +294,6 @@ export function DashboardContent({
                     <button
                       type="button"
                       data-testid="dashboard-default-price-estimate"
-                      aria-label={t("dashboard:default_price_estimate_notice")}
                       className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs font-medium"
                     >
                       <Icons.Info className="h-3.5 w-3.5 shrink-0" />
@@ -296,8 +301,13 @@ export function DashboardContent({
                     </button>
                   }
                 />
-                <PopoverContent align="start" className="w-72 max-w-xs p-3 text-xs">
-                  {t("dashboard:default_price_estimate_notice")}
+                <PopoverContent align="start" className="w-72 max-w-xs space-y-1 p-3 text-xs">
+                  <PopoverTitle className="text-xs font-medium">
+                    {t("dashboard:default_price_estimate_badge")}
+                  </PopoverTitle>
+                  <PopoverDescription className="text-muted-foreground text-xs">
+                    {t("dashboard:default_price_estimate_notice")}
+                  </PopoverDescription>
                 </PopoverContent>
               </Popover>
             )}
