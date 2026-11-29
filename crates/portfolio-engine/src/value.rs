@@ -2056,19 +2056,75 @@ pub(crate) fn has_surviving_default_unit_price_flow(
             .account(id)
             .is_some_and(|account| account.tracking == TrackingMode::Holdings)
     };
+    let is_candidate = |event: &EventEffect| -> bool {
+        let Some(flow) = event.flow else {
+            return false;
+        };
+        if flow.source != FlowSource::DefaultUnitPriceFallback
+            || flow.amount.is_zero()
+            || event.date <= start
+            || event.date > end
+            || !scope.contains(&event.account)
+            || holdings(&event.account)
+        {
+            return false;
+        }
+        // Same-account internal pairs never enter an account's stored flows.
+        if let Boundary::Internal { counterparty } = &event.boundary {
+            if counterparty == &event.account {
+                return false;
+            }
+        }
+        !flow.amount.round_dp(STORED_PRECISION).is_zero()
+    };
+
+    // Single-account scopes have no cross-account pairs to net.
+    if scope.len() < 2 {
+        return effects.events.iter().any(is_candidate);
+    }
+
+    let candidates: Vec<&EventEffect> = effects
+        .events
+        .iter()
+        .filter(|event| is_candidate(event))
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let candidate_sources: BTreeSet<&str> = candidates
+        .iter()
+        .map(|event| event.source.as_str())
+        .collect();
+    let relevant_pairs: Vec<&PairEffect> = effects
+        .pairs
+        .iter()
+        .filter(|pair| {
+            pair.in_account != pair.out_account
+                && scope.contains(&pair.in_account)
+                && scope.contains(&pair.out_account)
+                && !holdings(&pair.in_account)
+                && !holdings(&pair.out_account)
+                && (candidate_sources.contains(pair.transfer_in.as_str())
+                    || candidate_sources.contains(pair.transfer_out.as_str()))
+        })
+        .collect();
+    if relevant_pairs.is_empty() {
+        return true;
+    }
+
+    let needed_sources: BTreeSet<&str> = relevant_pairs
+        .iter()
+        .flat_map(|pair| [pair.transfer_in.as_str(), pair.transfer_out.as_str()])
+        .collect();
     let by_source: BTreeMap<&str, &EventEffect> = effects
         .events
         .iter()
+        .filter(|event| needed_sources.contains(event.source.as_str()))
         .map(|event| (event.source.as_str(), event))
         .collect();
     let mut netted_by_source: BTreeMap<&str, Decimal> = BTreeMap::new();
-    for pair in effects.pairs.iter().filter(|pair| {
-        pair.in_account != pair.out_account
-            && scope.contains(&pair.in_account)
-            && scope.contains(&pair.out_account)
-            && !holdings(&pair.in_account)
-            && !holdings(&pair.out_account)
-    }) {
+    for pair in relevant_pairs {
         let leg = |source: &ActivityId| {
             by_source
                 .get(source.as_str())
@@ -2089,25 +2145,10 @@ pub(crate) fn has_surviving_default_unit_price_flow(
         }
     }
 
-    effects.events.iter().any(|event| {
-        if event.date <= start || event.date > end || !scope.contains(&event.account) {
-            return false;
-        }
-        if holdings(&event.account) {
-            return false;
-        }
-        // Same-account internal pairs never enter an account's stored flows.
-        if let Boundary::Internal { counterparty } = &event.boundary {
-            if counterparty == &event.account {
-                return false;
-            }
-        }
+    candidates.into_iter().any(|event| {
         let Some(flow) = event.flow else {
             return false;
         };
-        if flow.source != FlowSource::DefaultUnitPriceFallback || flow.amount.is_zero() {
-            return false;
-        }
         let flow_amount = flow.amount.round_dp(STORED_PRECISION);
         let netted_amount = netted_by_source
             .get(event.source.as_str())
