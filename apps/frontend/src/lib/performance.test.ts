@@ -2,6 +2,7 @@ import type { PerformanceResult } from "@/lib/types";
 import { describe, expect, it } from "vitest";
 
 import {
+  hasDefaultUnitPriceWarning,
   performancePeriodPnl,
   performanceSummaryReturn,
   shouldDisplayAnnualizedPerformanceReturn,
@@ -166,5 +167,25 @@ describe("shouldDisplayAnnualizedPerformanceReturn", () => {
     result.period = { startDate: "2026-01-01", endDate: "2026-06-30" };
 
     expect(shouldDisplayAnnualizedPerformanceReturn(result)).toBe(false);
+  });
+});
+
+describe("hasDefaultUnitPriceWarning", () => {
+  it("detects default-unit-price fallback warnings without matching unrelated warnings", () => {
+    const plain = baseResult();
+    plain.dataQuality.warnings = ["Backend performance warning that belongs in Health Center."];
+    expect(hasDefaultUnitPriceWarning(plain)).toBe(false);
+
+    const flagged = baseResult();
+    flagged.dataQuality.warnings = [
+      "Some valuation rows used an asset's default unit price because no historical quote was available; returns may reflect the transition between assumed and observed prices.",
+    ];
+    expect(hasDefaultUnitPriceWarning(flagged)).toBe(true);
+
+    const summaryOnly = baseResult();
+    summaryOnly.summary!.reasons = [
+      "Some valuation rows used an asset's default unit price because no historical quote was available.",
+    ];
+    expect(hasDefaultUnitPriceWarning(summaryOnly)).toBe(true);
   });
 });

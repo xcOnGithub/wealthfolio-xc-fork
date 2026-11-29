@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
-use rust_decimal::{prelude::FromPrimitive, Decimal};
+use rust_decimal::{
+    prelude::{FromPrimitive, ToPrimitive},
+    Decimal,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -210,6 +213,116 @@ pub fn contract_multiplier_from_asset_metadata(
     let is_option = instrument_type == Some(&InstrumentType::Option);
     explicit_contract_multiplier_from_asset_metadata(instrument_type, metadata)
         .unwrap_or_else(|| instrument_default_multiplier(is_option, false))
+}
+
+/// Top-level asset metadata key for an optional fallback unit price (e.g., `$1`
+/// par price for cash-equivalent or money-market sweep funds). Explicit quotes
+/// and explicit cost basis always take precedence when present.
+pub const DEFAULT_UNIT_PRICE_METADATA_KEY: &str = "defaultUnitPrice";
+
+/// Resolves an optional fallback unit price from persisted asset metadata.
+///
+/// Accepts finite positive JSON numbers or decimal strings; non-positive or
+/// unparseable values are ignored.
+pub fn default_unit_price_from_asset_metadata(metadata: Option<&Value>) -> Option<Decimal> {
+    metadata
+        .and_then(|value| value.get(DEFAULT_UNIT_PRICE_METADATA_KEY))
+        .and_then(|value| match value {
+            Value::Number(num) => num
+                .to_string()
+                .parse::<Decimal>()
+                .ok()
+                .or_else(|| num.as_f64().and_then(Decimal::from_f64)),
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                trimmed
+                    .parse::<Decimal>()
+                    .ok()
+                    .or_else(|| Decimal::from_scientific(trimmed).ok())
+            }
+            _ => None,
+        })
+        .filter(|price| *price > Decimal::ZERO)
+}
+
+fn decimal_to_json_price_value(price: Decimal) -> Value {
+    let normalized = price.normalize();
+    if normalized.is_integer() {
+        if let Some(int_val) = normalized.to_u64() {
+            return Value::Number(serde_json::Number::from(int_val));
+        }
+        if let Some(int_val) = normalized.to_i64() {
+            return Value::Number(serde_json::Number::from(int_val));
+        }
+    }
+    if let Some(f) = normalized.to_f64() {
+        if let Some(num) = serde_json::Number::from_f64(f) {
+            if num.to_string().parse::<Decimal>().ok() == Some(normalized) {
+                return Value::Number(num);
+            }
+        }
+    }
+    Value::String(normalized.to_string())
+}
+
+/// Rescales `metadata.defaultUnitPrice` in place when an asset's quote currency
+/// changes between equivalent major and subunit denominations (for example
+/// `GBP` <-> `GBp`, `KWD` <-> `KWF`, `USD` <-> `USX`, `ILS` <-> `ILA`,
+/// `ZAR` <-> `ZAc`). Leaves metadata untouched when the currencies are
+/// identical, share the same scale factor (`GBp` <-> `GBX`), or belong to
+/// different major currencies.
+///
+/// Returns `true` if `metadata` was modified.
+pub fn rescale_default_unit_price_in_metadata(
+    metadata: &mut Option<Value>,
+    from_quote_ccy: &str,
+    to_quote_ccy: &str,
+) -> bool {
+    let from = from_quote_ccy.trim();
+    let to = to_quote_ccy.trim();
+    if from.is_empty() || to.is_empty() {
+        return false;
+    }
+
+    let from_rule = crate::fx::currency::get_normalization_rule(from);
+    let to_rule = crate::fx::currency::get_normalization_rule(to);
+    let from_major = from_rule.map(|r| r.major_code).unwrap_or(from);
+    let to_major = to_rule.map(|r| r.major_code).unwrap_or(to);
+    if !from_major.eq_ignore_ascii_case(to_major) {
+        return false;
+    }
+
+    let from_factor = from_rule.map(|r| r.factor).unwrap_or(Decimal::ONE);
+    let to_factor = to_rule.map(|r| r.factor).unwrap_or(Decimal::ONE);
+    if from_factor == to_factor {
+        return false;
+    }
+
+    let Some(price) = default_unit_price_from_asset_metadata(metadata.as_ref()) else {
+        return false;
+    };
+    let Some(map) = metadata.as_mut().and_then(Value::as_object_mut) else {
+        return false;
+    };
+
+    let converted = price
+        .checked_mul(from_factor)
+        .and_then(|major| major.checked_div(to_factor))
+        .map(|scaled| scaled.normalize())
+        .filter(|scaled| {
+            *scaled > Decimal::ZERO && *scaled <= wealthfolio_portfolio_engine::model::MAX_MAGNITUDE
+        });
+
+    match converted {
+        Some(scaled) => {
+            map.insert(
+                DEFAULT_UNIT_PRICE_METADATA_KEY.to_string(),
+                decimal_to_json_price_value(scaled),
+            );
+            true
+        }
+        None => map.remove(DEFAULT_UNIT_PRICE_METADATA_KEY).is_some(),
+    }
 }
 
 /// Bond specification stored in Asset.metadata["bond"]
@@ -498,6 +611,18 @@ impl Asset {
             self.instrument_type.as_ref(),
             self.metadata.as_ref(),
         )
+    }
+
+    /// Returns the optional fallback unit price for this asset, in `quote_ccy`.
+    ///
+    /// Used when no quote exists on or before a valuation date and as a fallback
+    /// unit cost for holdings snapshots with unknown cost basis. Returns `None`
+    /// for FX assets, alternative assets, or assets without a quote currency.
+    pub fn default_unit_price(&self) -> Option<Decimal> {
+        if !self.is_holdable() || self.is_alternative() || self.quote_ccy.trim().is_empty() {
+            return None;
+        }
+        default_unit_price_from_asset_metadata(self.metadata.as_ref())
     }
 
     /// Get option metadata if this is an option (instrument_type = OPTION)
@@ -1600,6 +1725,66 @@ mod tests {
             sym.starts_with("US"),
             "US Treasury CUSIP with USD currency should get US prefix, got {}",
             sym
+        );
+    }
+
+    #[test]
+    fn rescale_default_unit_price_preserves_denomination_across_quote_units() {
+        let mut gbp_meta = Some(serde_json::json!({ "defaultUnitPrice": 1, "note": "keep" }));
+        assert!(rescale_default_unit_price_in_metadata(
+            &mut gbp_meta,
+            "GBP",
+            "GBp"
+        ));
+        assert_eq!(
+            gbp_meta,
+            Some(serde_json::json!({ "defaultUnitPrice": 100, "note": "keep" }))
+        );
+
+        assert!(rescale_default_unit_price_in_metadata(
+            &mut gbp_meta,
+            "GBp",
+            "GBP"
+        ));
+        assert_eq!(
+            gbp_meta,
+            Some(serde_json::json!({ "defaultUnitPrice": 1, "note": "keep" }))
+        );
+
+        // Equivalent subunit alias (GBp <-> GBX) and different major currency (GBP -> USD) are untouched.
+        assert!(!rescale_default_unit_price_in_metadata(
+            &mut gbp_meta,
+            "GBp",
+            "GBX"
+        ));
+        assert!(!rescale_default_unit_price_in_metadata(
+            &mut gbp_meta,
+            "GBP",
+            "USD"
+        ));
+
+        // 1/1000 subunit (KWD <-> KWF) and exact decimal precision preservation.
+        let mut kwd_meta = Some(serde_json::json!({ "defaultUnitPrice": "1.0000000000000001" }));
+        assert!(rescale_default_unit_price_in_metadata(
+            &mut kwd_meta,
+            "KWD",
+            "KWF"
+        ));
+        assert_eq!(
+            default_unit_price_from_asset_metadata(kwd_meta.as_ref()),
+            Some("1000.0000000000001".parse::<Decimal>().unwrap())
+        );
+
+        // Overflow beyond MAX_MAGNITUDE clears stale default instead of silently mispricing by 100x.
+        let mut huge_meta = Some(serde_json::json!({ "defaultUnitPrice": "10000000000000000000" }));
+        assert!(rescale_default_unit_price_in_metadata(
+            &mut huge_meta,
+            "GBP",
+            "GBp"
+        ));
+        assert_eq!(
+            default_unit_price_from_asset_metadata(huge_meta.as_ref()),
+            None
         );
     }
 }

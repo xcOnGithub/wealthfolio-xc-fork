@@ -323,6 +323,7 @@ pub(super) fn read(
             daily_statements,
             observed_snapshot_history,
             provider_trade_dates,
+            default_unit_price_basis_positions: HashMap::new(),
             base_currency: settings
                 .get(wealthfolio_core::settings::SETTING_BASE_CURRENCY)
                 .cloned()

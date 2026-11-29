@@ -273,6 +273,13 @@
     "search_exchanges": "Börsen suchen...",
     "contract_multiplier": "Kontraktmultiplikator",
     "contract_multiplier_hint": "Jeder Kontrakt entspricht so vielen Basiswerteinheiten. Leer lassen für den Standardwert {{default}}.",
+    "default_unit_price": "Standard-Stückpreis",
+    "default_unit_price_hint": "Fallback-Stückpreis (z. B. 1 für Geldmarktfonds), der verwendet wird, wenn kein Kurs oder keine Anschaffungskosten vorliegen. Explizite Kurse und Kosten haben immer Vorrang.",
+    "default_unit_price_positive": "Der Standard-Stückpreis muss größer als 0 sein",
+    "default_unit_price_max": "Der Standard-Stückpreis ist zu hoch",
+    "default_price_badge": "Standard",
+    "use_par_default": "Nennwert {{default}} verwenden",
+    "clear_default_unit_price": "Löschen",
     "maturity_date": "Fälligkeitsdatum",
     "coupon_rate": "Kuponsatz (%)",
     "coupon_frequency": "Kuponfrequenz",
@@ -315,7 +322,12 @@
       "bond": "Anleihe",
       "option": "Option",
       "metal": "Metall (Rohstoff)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "Währung wurde von {{from}} auf {{to}} geändert. Bestätigen oder aktualisieren Sie diesen Standard-Stückpreis vor dem Speichern.",
+    "default_unit_price_currency_confirm_error": "Der Standard-Stückpreis wurde in {{from}} eingegeben. Bestätigen, aktualisieren oder löschen Sie ihn für {{to}} vor dem Speichern.",
+    "confirm_default_unit_price_currency": "In {{currency}} beibehalten",
+    "default_unit_price_currency_review_hint": "Standard-Stückpreis muss für {{to}} überprüft werden.",
+    "review_default_unit_price": "Prüfen"
   },
   "assetForm": {
     "symbol": "Symbol",

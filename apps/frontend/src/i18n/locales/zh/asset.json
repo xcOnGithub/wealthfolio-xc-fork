@@ -273,6 +273,13 @@
     "search_exchanges": "搜索交易所……",
     "contract_multiplier": "合约乘数",
     "contract_multiplier_hint": "每份合约代表的标的单位数。留空则使用标准值 {{default}}。",
+    "default_unit_price": "默认单位价格",
+    "default_unit_price_hint": "在缺少行情或快照成本基础时使用的兜底单位价格（例如现金等价物基金的 1）。显式行情和成本基础始终优先。",
+    "default_unit_price_positive": "默认单位价格必须大于 0",
+    "default_unit_price_max": "默认单位价格过大",
+    "default_price_badge": "默认",
+    "use_par_default": "使用面值 {{default}}",
+    "clear_default_unit_price": "清除",
     "maturity_date": "到期日",
     "coupon_rate": "票息率 (%)",
     "coupon_frequency": "付息频率",
@@ -315,7 +322,12 @@
       "bond": "债券",
       "option": "期权",
       "metal": "金属（商品）"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "货币已从 {{from}} 更改为 {{to}}。请在保存前确认或更新此默认单位价格。",
+    "default_unit_price_currency_confirm_error": "默认单位价格按 {{from}} 输入。请在保存前针对 {{to}} 确认、更新或清除该价格。",
+    "confirm_default_unit_price_currency": "保留为 {{currency}}",
+    "default_unit_price_currency_review_hint": "需要针对 {{to}} 确认默认单位价格。",
+    "review_default_unit_price": "查看"
   },
   "assetForm": {
     "symbol": "代码",

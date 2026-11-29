@@ -642,6 +642,7 @@ mod tests {
             fx_rate: Some(dec!(1)),
             market_value: MonetaryValue::new(dec!(2000), dec!(2000)),
             cost_basis: Some(MonetaryValue::new(dec!(1000), dec!(1000))),
+            cost_basis_from_default_unit_price: false,
             price: Some(dec!(200)),
             unrealized_gain: None,
             unrealized_gain_pct: None,

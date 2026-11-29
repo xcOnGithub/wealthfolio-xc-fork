@@ -409,3 +409,200 @@ describe("AssetEditSheet exchange", () => {
     expect(payload.instrumentExchangeMic).toBeUndefined();
   });
 });
+
+describe("AssetEditSheet default unit price", () => {
+  beforeEach(() => {
+    mutateAsync.mockReset();
+    mutateAsync.mockResolvedValue(undefined);
+  });
+
+  function renderMarketDataSheet(asset: Asset) {
+    return render(
+      <AssetEditSheet asset={asset} open defaultTab="market-data" onOpenChange={vi.fn()} />,
+    );
+  }
+
+  it("lets the user apply the 1 par default and save it to metadata", async () => {
+    renderMarketDataSheet(buildAsset({ quoteMode: "MANUAL" }));
+
+    fireEvent.click(screen.getByTestId("asset-default-unit-price-set-par"));
+    expect(screen.getByTestId("asset-default-unit-price")).toHaveValue("1");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    expect(await saveAndGetMetadata()).toMatchObject({ defaultUnitPrice: 1 });
+  });
+
+  it("loads a seeded par default and lets the user modify or clear it", async () => {
+    renderMarketDataSheet(buildAsset({ quoteMode: "MANUAL", metadata: { defaultUnitPrice: 1 } }));
+
+    const input = screen.getByTestId("asset-default-unit-price");
+    expect(input).toHaveValue("1");
+
+    setInputValue(input, "1.05");
+    expect(await saveAndGetMetadata()).toMatchObject({ defaultUnitPrice: 1.05 });
+
+    mutateAsync.mockReset();
+    mutateAsync.mockResolvedValue(undefined);
+    fireEvent.click(screen.getByTestId("asset-default-unit-price-clear"));
+    expect(input).toHaveValue("");
+    expect(await saveAndGetMetadata()).not.toHaveProperty("defaultUnitPrice");
+  });
+
+  it("preserves a stored defaultUnitPrice on an unrelated General tab save", async () => {
+    renderSheet(buildAsset({ quoteMode: "MANUAL", metadata: { defaultUnitPrice: 1 } }));
+    setInputValue(screen.getByRole("textbox", { name: /^name$/i }), "Renamed Sweep");
+
+    expect(await saveAndGetMetadata()).toMatchObject({ defaultUnitPrice: 1 });
+  });
+
+  it("preserves untouched string defaultUnitPrice values without coercing hex or losing decimal precision", async () => {
+    const { unmount } = renderSheet(
+      buildAsset({ quoteMode: "MANUAL", metadata: { defaultUnitPrice: "0x10" } }),
+    );
+    setInputValue(screen.getByRole("textbox", { name: /^name$/i }), "Renamed Hex");
+    expect(await saveAndGetMetadata()).toMatchObject({ defaultUnitPrice: "0x10" });
+    unmount();
+
+    mutateAsync.mockReset();
+    mutateAsync.mockResolvedValue(undefined);
+    renderSheet(
+      buildAsset({
+        quoteMode: "MANUAL",
+        metadata: { defaultUnitPrice: "1.0000000000000001" },
+      }),
+    );
+    setInputValue(screen.getByRole("textbox", { name: /^name$/i }), "Renamed Precise");
+    expect(await saveAndGetMetadata()).toMatchObject({
+      defaultUnitPrice: "1.0000000000000001",
+    });
+  });
+
+  it("clears defaultUnitPrice when emptied via keyboard input and rejects zero", async () => {
+    renderMarketDataSheet(buildAsset({ quoteMode: "MANUAL", metadata: { defaultUnitPrice: 1 } }));
+
+    const input = screen.getByTestId("asset-default-unit-price");
+    setInputValue(input, "0");
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/default unit price must be greater than 0/i)).toBeInTheDocument(),
+    );
+    expect(mutateAsync).not.toHaveBeenCalled();
+
+    setInputValue(input, "");
+    expect(await saveAndGetMetadata()).not.toHaveProperty("defaultUnitPrice");
+  });
+
+  it("rejects defaultUnitPrice above the valuation engine maximum and accepts the boundary", async () => {
+    renderMarketDataSheet(buildAsset({ quoteMode: "MANUAL" }));
+
+    const input = screen.getByTestId("asset-default-unit-price");
+    setInputValue(input, "1000000000000000000000");
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/default unit price is too large/i)).toBeInTheDocument(),
+    );
+    expect(mutateAsync).not.toHaveBeenCalled();
+
+    setInputValue(input, "100000000000000000000");
+    expect(await saveAndGetMetadata()).toMatchObject({ defaultUnitPrice: 1e20 });
+  });
+
+  it("does not show defaultUnitPrice on FX or alternative assets", () => {
+    renderMarketDataSheet(buildAsset({ kind: "FX" }));
+    expect(screen.queryByTestId("asset-default-unit-price")).not.toBeInTheDocument();
+
+    renderMarketDataSheet(buildAsset({ kind: "PROPERTY" }));
+    expect(screen.queryByTestId("asset-default-unit-price")).not.toBeInTheDocument();
+  });
+
+  async function selectCurrency(code: string) {
+    fireEvent.click(screen.getByRole("combobox", { name: "Currency" }));
+    const search = await screen.findByPlaceholderText("Search currency...");
+    fireEvent.change(search, { target: { value: code } });
+    fireEvent.keyDown(search, { key: "Enter" });
+  }
+
+  function stubCurrencyInputDom() {
+    class ResizeObserverStub {
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollIntoView",
+    );
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    return () => {
+      vi.unstubAllGlobals();
+      if (originalScrollIntoView) {
+        Object.defineProperty(Element.prototype, "scrollIntoView", originalScrollIntoView);
+      } else {
+        Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      }
+    };
+  }
+
+  it("rescales defaultUnitPrice when switching between subunit and major quote currencies", async () => {
+    const restoreDom = stubCurrencyInputDom();
+    try {
+      const { unmount } = renderSheet(
+        buildAsset({ quoteMode: "MANUAL", quoteCcy: "GBp", metadata: { defaultUnitPrice: 100 } }),
+      );
+      await selectCurrency("GBP");
+      fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+      expect(mutateAsync.mock.calls.at(-1)![0]).toMatchObject({
+        quoteCcy: "GBP",
+        metadata: { defaultUnitPrice: 1 },
+      });
+      unmount();
+
+      mutateAsync.mockReset();
+      mutateAsync.mockResolvedValue(undefined);
+      renderSheet(
+        buildAsset({ quoteMode: "MANUAL", quoteCcy: "GBP", metadata: { defaultUnitPrice: 1 } }),
+      );
+      await selectCurrency("GBp");
+      fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+      expect(mutateAsync.mock.calls.at(-1)![0]).toMatchObject({
+        quoteCcy: "GBp",
+        metadata: { defaultUnitPrice: 100 },
+      });
+    } finally {
+      restoreDom();
+    }
+  });
+
+  it("requires confirmation before saving defaultUnitPrice after changing to a different major currency", async () => {
+    const restoreDom = stubCurrencyInputDom();
+    try {
+      renderSheet(
+        buildAsset({ quoteMode: "MANUAL", quoteCcy: "USD", metadata: { defaultUnitPrice: 1 } }),
+      );
+      await selectCurrency("EUR");
+
+      // Saving before confirming switches to Market Data and blocks persistence.
+      fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+      expect(await screen.findByTestId("default-unit-price-currency-warning")).toBeInTheDocument();
+      expect(mutateAsync).not.toHaveBeenCalled();
+
+      // Confirming allows saving the price in the new currency.
+      fireEvent.click(screen.getByTestId("default-unit-price-confirm-currency"));
+      expect(screen.queryByTestId("default-unit-price-currency-warning")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+      expect(mutateAsync.mock.calls.at(-1)![0]).toMatchObject({
+        quoteCcy: "EUR",
+        metadata: { defaultUnitPrice: 1 },
+      });
+    } finally {
+      restoreDom();
+    }
+  });
+});

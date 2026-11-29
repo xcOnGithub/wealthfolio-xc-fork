@@ -2312,6 +2312,7 @@ mod tests {
             fx_rate: None,
             market_value: MonetaryValue::new(quantity, quantity),
             cost_basis: None,
+            cost_basis_from_default_unit_price: false,
             price: None,
             purchase_price: None,
             unrealized_gain: None,

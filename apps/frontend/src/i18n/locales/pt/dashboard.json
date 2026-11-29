@@ -117,5 +117,7 @@
     "unavailable": "A carteira selecionada já não está disponível. São apresentadas todas as contas.",
     "load_error": "Não foi possível carregar a carteira selecionada.",
     "empty": "Não há contas para exibir nesta carteira."
-  }
+  },
+  "default_price_estimate_badge": "Usa preço padrão",
+  "default_price_estimate_notice": "Inclui avaliações ou custo de aquisição usando o preço unitário padrão de um ativo por falta de cotação histórica ou custo registrado; os retornos podem refletir preços presumidos."
 }

@@ -65,6 +65,7 @@ struct ValuationKeyframe {
     cash: BTreeMap<Currency, Decimal>,
     net_contribution: Decimal,
     net_contribution_base: Decimal,
+    uses_default_unit_price_basis: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +97,18 @@ impl PricedPosition {
             BasisStatus::Unknown
         }
     }
+}
+
+/// Optional asset-level fallback unit price and quote currency used only when
+/// no quote observation exists on or before the valued date.
+fn fallback_unit_price<'a>(
+    facts: &'a CanonicalFacts,
+    asset: &AssetId,
+) -> Option<(Decimal, &'a str)> {
+    let info = facts.assets.get(asset)?;
+    let price = info.default_unit_price?;
+    let currency = info.quote_currency.as_ref()?;
+    Some((price, currency.as_str()))
 }
 
 /// Dense daily valuations per account (transactions-mode from the projection,
@@ -338,6 +351,8 @@ pub fn aggregate_scope(
                 performance_eligible_value_base: Decimal::ZERO,
                 value_status: ValueStatus::Complete,
                 basis_status: BasisStatus::NotApplicable,
+                uses_default_unit_price: false,
+                uses_default_unit_price_basis: false,
                 flow: DailyFlow::default(),
             });
             entry.cash_balance += day.cash_balance_base;
@@ -358,6 +373,8 @@ pub fn aggregate_scope(
             entry.performance_eligible_value_base += day.performance_eligible_value_base;
             entry.value_status = entry.value_status.combine(day.value_status);
             entry.basis_status = entry.basis_status.combine(day.basis_status);
+            entry.uses_default_unit_price |= day.uses_default_unit_price;
+            entry.uses_default_unit_price_basis |= day.uses_default_unit_price_basis;
         }
     }
     let mut days: Vec<DailyValuation> = by_date.into_values().collect();
@@ -403,7 +420,11 @@ fn opening_flow(
         return DailyFlow {
             inflow_base,
             outflow_base,
-            source: FlowSource::QuoteDerivedMarketValue,
+            source: if day.uses_default_unit_price {
+                FlowSource::DefaultUnitPriceFallback
+            } else {
+                FlowSource::QuoteDerivedMarketValue
+            },
         };
     }
     if let Some(flow) = scope_flows(effects, std::slice::from_ref(account), window).get(&day.date) {
@@ -555,6 +576,7 @@ fn keyframes_for(
                     cash: observed.cash.clone(),
                     net_contribution: observed.net_contribution,
                     net_contribution_base: observed.net_contribution_base,
+                    uses_default_unit_price_basis: observed.uses_default_unit_price_basis,
                 },
             );
         }
@@ -617,6 +639,7 @@ fn keyframes_for(
                     cash: frame.state.cash.clone(),
                     net_contribution: frame.state.net_contribution,
                     net_contribution_base: frame.state.net_contribution_base,
+                    uses_default_unit_price_basis: false,
                 },
             );
         }
@@ -754,31 +777,39 @@ impl<'a> Valuer<'a> {
         let mut unpriced = 0u32;
         let mut basis_status = BasisStatus::NotApplicable;
         let mut unavailable = false;
+        let mut uses_default_unit_price = false;
         for (asset, position) in &keyframe.positions {
             if position.alternative || position.quantity.is_zero() {
                 continue;
             }
             basis_status = basis_status.combine(position.basis_status());
-            let Some(quote) = surfaces.quotes.latest_on_or_before(asset, day) else {
-                unpriced += 1;
-                self.report(
-                    DiagnosticCode::MissingQuote,
-                    format!("{}:{asset}", self.account),
-                    format!("no quote on or before {day} for {asset}; position unpriced"),
-                );
-                continue;
-            };
-            let age = (day - quote.day).num_days();
-            if age > 0 {
-                let entry = self
-                    .carried
-                    .entry(asset.clone())
-                    .or_insert((0, quote.day, day));
-                if age > entry.0 {
-                    *entry = (age, quote.day, day);
-                }
-            }
-            let (quote_major, factor) = policy.normalize_currency(quote.currency.as_str());
+            let (unit_price, quote_currency, apply_split_price, used_default_price) =
+                if let Some(quote) = surfaces.quotes.latest_on_or_before(asset, day) {
+                    let age = (day - quote.day).num_days();
+                    if age > 0 {
+                        let entry = self
+                            .carried
+                            .entry(asset.clone())
+                            .or_insert((0, quote.day, day));
+                        if age > entry.0 {
+                            *entry = (age, quote.day, day);
+                        }
+                    }
+                    (quote.close, quote.currency.as_str(), true, false)
+                } else if let Some((price, currency)) =
+                    fallback_unit_price(self.resolved.facts, asset)
+                {
+                    (price, currency, false, true)
+                } else {
+                    unpriced += 1;
+                    self.report(
+                        DiagnosticCode::MissingQuote,
+                        format!("{}:{asset}", self.account),
+                        format!("no quote on or before {day} for {asset}; position unpriced"),
+                    );
+                    continue;
+                };
+            let (quote_major, factor) = policy.normalize_currency(quote_currency);
             let rate = if quote_major == account_currency {
                 Some(Decimal::ONE)
             } else {
@@ -799,20 +830,25 @@ impl<'a> Valuer<'a> {
             } else {
                 Some(Decimal::ONE)
             };
-            let market_value = surfaces
-                .split_price_factor(asset, day)
-                .zip(quantity_factor)
-                .and_then(|(split_factor, quantity_factor)| {
-                    arith::product(&[
-                        position.quantity,
-                        quantity_factor,
-                        quote.close,
-                        factor,
-                        split_factor,
-                        position.contract_multiplier,
-                        rate,
-                    ])
-                });
+            let split_factor = if apply_split_price {
+                surfaces.split_price_factor(asset, day)
+            } else {
+                surfaces.recorded_split_price_factor(asset, day)
+            };
+            let market_value =
+                split_factor
+                    .zip(quantity_factor)
+                    .and_then(|(split_factor, quantity_factor)| {
+                        arith::product(&[
+                            position.quantity,
+                            quantity_factor,
+                            unit_price,
+                            factor,
+                            split_factor,
+                            position.contract_multiplier,
+                            rate,
+                        ])
+                    });
             let Some(market_value) = market_value else {
                 unpriced += 1;
                 unavailable = true;
@@ -825,6 +861,7 @@ impl<'a> Valuer<'a> {
             };
             investment += market_value;
             priced += 1;
+            uses_default_unit_price |= used_default_price;
             if position.basis_status() == BasisStatus::Complete {
                 eligible += market_value;
             }
@@ -915,6 +952,8 @@ impl<'a> Valuer<'a> {
                 performance_eligible_value_base: Decimal::ZERO,
                 value_status: ValueStatus::Unavailable,
                 basis_status,
+                uses_default_unit_price,
+                uses_default_unit_price_basis: keyframe.uses_default_unit_price_basis,
                 flow: DailyFlow::default(),
             };
         };
@@ -950,6 +989,8 @@ impl<'a> Valuer<'a> {
             performance_eligible_value_base: eligible_base,
             value_status,
             basis_status,
+            uses_default_unit_price,
+            uses_default_unit_price_basis: keyframe.uses_default_unit_price_basis,
             flow: DailyFlow::default(),
         }
     }
@@ -1085,29 +1126,32 @@ impl<'a> Valuer<'a> {
                         },
                     );
                 }
-                if let Some(quote) = self
+                let transfer_price = self
                     .resolved
                     .surfaces
                     .quotes
                     .latest_on_or_before(asset, event.date)
-                {
-                    let (quote_major, factor) = policy.normalize_currency(quote.currency.as_str());
+                    .map(|quote| (quote.close, quote.currency.as_str(), true))
+                    .or_else(|| {
+                        fallback_unit_price(self.resolved.facts, asset)
+                            .map(|(price, currency)| (price, currency, false))
+                    });
+                if let Some((unit_price, quote_currency, is_explicit_quote)) = transfer_price {
+                    let (quote_major, factor) = policy.normalize_currency(quote_currency);
                     // The transferred units are the units held on the day, so
                     // they are priced like the position (`value_day`): with
-                    // the factor of every provider-adjusted split after it.
-                    let market_value = self
-                        .resolved
-                        .surfaces
-                        .split_price_factor(asset, event.date)
-                        .and_then(|split_factor| {
-                            arith::product(&[
-                                quantity,
-                                quote.close,
-                                factor,
-                                split_factor,
-                                multiplier,
-                            ])
-                        });
+                    // the factor of every provider-adjusted split after it (or
+                    // every recorded split after it for a current-unit default).
+                    let split_factor = if is_explicit_quote {
+                        self.resolved.surfaces.split_price_factor(asset, event.date)
+                    } else {
+                        self.resolved
+                            .surfaces
+                            .recorded_split_price_factor(asset, event.date)
+                    };
+                    let market_value = split_factor.and_then(|split_factor| {
+                        arith::product(&[quantity, unit_price, factor, split_factor, multiplier])
+                    });
                     let Some(market_value) = market_value else {
                         self.report(
                             DiagnosticCode::ValueOutOfRange,
@@ -1129,8 +1173,10 @@ impl<'a> Valuer<'a> {
                     if !market_value.is_zero() {
                         let source = if unknown {
                             FlowSource::UnknownBoundaryTransfer
-                        } else {
+                        } else if is_explicit_quote {
                             FlowSource::QuoteDerivedMarketValue
+                        } else {
+                            FlowSource::DefaultUnitPriceFallback
                         };
                         return self.priced(market_value.abs(), quote_major, event, source);
                     }
@@ -1319,7 +1365,13 @@ impl<'a> Valuer<'a> {
             days[index].flow = DailyFlow {
                 inflow_base: inflow,
                 outflow_base: outflow,
-                source: FlowSource::QuoteDerivedMarketValue,
+                source: if prev_at_curr.uses_default_unit_price
+                    || days[index].uses_default_unit_price
+                {
+                    FlowSource::DefaultUnitPriceFallback
+                } else {
+                    FlowSource::QuoteDerivedMarketValue
+                },
             };
         }
     }
@@ -1924,19 +1976,7 @@ fn internal_adjustments<'a>(
         // dust is none, as the receiver books it: the sender's units are the
         // sum of the slices it relieved, which can fall short of what it sent
         // by a rounding.
-        let incoming_netted = match (incoming, outgoing) {
-            (Some((_, inflow)), Some((_, outflow)))
-                if pair.security && inflow.units - outflow.units >= QUANTITY_THRESHOLD =>
-            {
-                if inflow.source == FlowSource::QuoteDerivedMarketValue {
-                    arith::div(outflow.units, inflow.units)
-                        .and_then(|share| arith::mul(inflow.amount, share))
-                } else {
-                    Some(outflow.amount.min(inflow.amount))
-                }
-            }
-            _ => incoming.map(|(_, inflow)| inflow.amount),
-        };
+        let incoming_netted = paired_incoming_netted(pair, incoming, outgoing);
         for (event, flow, amount) in [
             incoming
                 .zip(incoming_netted)
@@ -1972,6 +2012,152 @@ fn internal_adjustments<'a>(
             )
         })
         .collect()
+}
+
+/// The portion of a paired transfer's incoming leg netted as scope-internal
+/// (matching [`internal_adjustments`]). When the sender held fewer units than
+/// the pair transferred, only the sender's share is netted and the remaining
+/// incoming units survive as an external inflow.
+fn paired_incoming_netted(
+    pair: &PairEffect,
+    incoming: Option<(&EventEffect, PricedFlow)>,
+    outgoing: Option<(&EventEffect, PricedFlow)>,
+) -> Option<Decimal> {
+    match (incoming, outgoing) {
+        (Some((_, inflow)), Some((_, outflow)))
+            if pair.security && inflow.units - outflow.units >= QUANTITY_THRESHOLD =>
+        {
+            if matches!(
+                inflow.source,
+                FlowSource::QuoteDerivedMarketValue | FlowSource::DefaultUnitPriceFallback
+            ) {
+                arith::div(outflow.units, inflow.units)
+                    .and_then(|share| arith::mul(inflow.amount, share))
+            } else {
+                Some(outflow.amount.min(inflow.amount))
+            }
+        }
+        _ => incoming.map(|(_, inflow)| inflow.amount),
+    }
+}
+
+/// Whether any non-holdings flow priced with an asset's `defaultUnitPrice`
+/// fallback survives scope netting inside `(start, end]` (`history[1..]`),
+/// including days where `FlowSource::combine` merged it into `Mixed` and
+/// paired transfers where only part of the incoming leg was netted.
+pub(crate) fn has_surviving_default_unit_price_flow(
+    effects: &Effects,
+    scope: &[AccountId],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> bool {
+    let holdings = |id: &AccountId| {
+        effects
+            .account(id)
+            .is_some_and(|account| account.tracking == TrackingMode::Holdings)
+    };
+    let is_candidate = |event: &EventEffect| -> bool {
+        let Some(flow) = event.flow else {
+            return false;
+        };
+        if flow.source != FlowSource::DefaultUnitPriceFallback
+            || flow.amount.is_zero()
+            || event.date <= start
+            || event.date > end
+            || !scope.contains(&event.account)
+            || holdings(&event.account)
+        {
+            return false;
+        }
+        // Same-account internal pairs never enter an account's stored flows.
+        if let Boundary::Internal { counterparty } = &event.boundary {
+            if counterparty == &event.account {
+                return false;
+            }
+        }
+        !flow.amount.round_dp(STORED_PRECISION).is_zero()
+    };
+
+    // Single-account scopes have no cross-account pairs to net.
+    if scope.len() < 2 {
+        return effects.events.iter().any(is_candidate);
+    }
+
+    let candidates: Vec<&EventEffect> = effects
+        .events
+        .iter()
+        .filter(|event| is_candidate(event))
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let candidate_sources: BTreeSet<&str> = candidates
+        .iter()
+        .map(|event| event.source.as_str())
+        .collect();
+    let relevant_pairs: Vec<&PairEffect> = effects
+        .pairs
+        .iter()
+        .filter(|pair| {
+            pair.in_account != pair.out_account
+                && scope.contains(&pair.in_account)
+                && scope.contains(&pair.out_account)
+                && !holdings(&pair.in_account)
+                && !holdings(&pair.out_account)
+                && (candidate_sources.contains(pair.transfer_in.as_str())
+                    || candidate_sources.contains(pair.transfer_out.as_str()))
+        })
+        .collect();
+    if relevant_pairs.is_empty() {
+        return true;
+    }
+
+    let needed_sources: BTreeSet<&str> = relevant_pairs
+        .iter()
+        .flat_map(|pair| [pair.transfer_in.as_str(), pair.transfer_out.as_str()])
+        .collect();
+    let by_source: BTreeMap<&str, &EventEffect> = effects
+        .events
+        .iter()
+        .filter(|event| needed_sources.contains(event.source.as_str()))
+        .map(|event| (event.source.as_str(), event))
+        .collect();
+    let mut netted_by_source: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for pair in relevant_pairs {
+        let leg = |source: &ActivityId| {
+            by_source
+                .get(source.as_str())
+                .and_then(|event| event.flow.map(|flow| (*event, flow)))
+        };
+        let (incoming, outgoing) = (leg(&pair.transfer_in), leg(&pair.transfer_out));
+        if let Some(((event, _), amount)) =
+            incoming.zip(paired_incoming_netted(pair, incoming, outgoing))
+        {
+            *netted_by_source
+                .entry(event.source.as_str())
+                .or_insert(Decimal::ZERO) += amount;
+        }
+        if let Some((event, flow)) = outgoing {
+            *netted_by_source
+                .entry(event.source.as_str())
+                .or_insert(Decimal::ZERO) += flow.amount;
+        }
+    }
+
+    candidates.into_iter().any(|event| {
+        let Some(flow) = event.flow else {
+            return false;
+        };
+        let flow_amount = flow.amount.round_dp(STORED_PRECISION);
+        let netted_amount = netted_by_source
+            .get(event.source.as_str())
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(STORED_PRECISION);
+        let surviving = flow_amount - flow_amount.min(netted_amount);
+        !surviving.is_zero()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2052,5 +2238,963 @@ fn stamp_flows(days: &mut [DailyValuation], flows: &BTreeMap<NaiveDate, DailyFlo
             outflow_base: outflow,
             source: FlowSource::NetContributionFallback,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::compile;
+    use crate::normalize::normalize;
+    use crate::project::project;
+    use crate::resolve::resolve_surfaces;
+    use rust_decimal_macros::dec;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn default_unit_price_values_unquoted_days_and_explicit_quotes_take_precedence() {
+        let facts = RawFacts {
+            policy: Policy::new(
+                Currency::parse("USD").unwrap(),
+                chrono_tz::UTC,
+                d(2026, 11, 12),
+            ),
+            accounts: vec![RawAccount {
+                id: "acct".into(),
+                currency: "USD".into(),
+                account_type: "SECURITIES".into(),
+                tracking_mode: "HOLDINGS".into(),
+                is_archived: false,
+                cost_basis_method: None,
+            }],
+            assets: vec![RawAsset {
+                id: "deposit".into(),
+                quote_currency: "USD".into(),
+                kind: "INVESTMENT".into(),
+                instrument_type: None,
+                contract_multiplier: None,
+                alternative: false,
+                default_unit_price: Some(dec!(1)),
+            }],
+            activities: vec![],
+            quotes: vec![RawQuote {
+                asset_id: "deposit".into(),
+                day: d(2026, 11, 11),
+                close: dec!(1.02),
+                currency: "USD".into(),
+                source: "MANUAL".into(),
+            }],
+            fx_rates: vec![],
+            observed_snapshots: vec![RawObservedSnapshot {
+                account_id: "acct".into(),
+                date: d(2026, 11, 9),
+                positions: vec![RawObservedPosition {
+                    asset_id: "deposit".into(),
+                    currency: "USD".into(),
+                    quantity: dec!(100),
+                    average_cost: dec!(1),
+                    total_cost_basis: dec!(100),
+                    cost_basis_account: Some(dec!(100)),
+                    cost_basis_base: Some(dec!(100)),
+                    cost_basis_status: Some(BasisStatus::Complete),
+                }],
+                cash: vec![],
+                cost_basis: dec!(100),
+                net_contribution: dec!(100),
+                net_contribution_base: dec!(100),
+                cash_total_account_currency: Decimal::ZERO,
+                cash_total_base_currency: Decimal::ZERO,
+                uses_default_unit_price_basis: false,
+            }],
+        };
+
+        let normalized = normalize(facts).unwrap();
+        let ledger = compile(&normalized.facts);
+        let range = DateRange {
+            start: d(2026, 11, 9),
+            end: d(2026, 11, 12),
+        };
+        let surfaces = resolve_surfaces(&normalized.facts, range);
+        let resolved = Resolved {
+            facts: &normalized.facts,
+            ledger: &ledger,
+            surfaces: &surfaces,
+            range,
+        };
+        let bundle = project(&ledger, &normalized.facts, &resolved.fx(), None, range).unwrap();
+        let series = value(&ValueInputs {
+            resolved,
+            bundle: &bundle,
+            lots: None,
+        });
+
+        let acct = &series[&AccountId::new("acct")];
+        assert!(
+            !acct
+                .diagnostics
+                .iter()
+                .any(|diag| diag.code == DiagnosticCode::MissingQuote),
+            "unexpected MissingQuote: {:?}",
+            acct.diagnostics
+        );
+        let by_date: BTreeMap<NaiveDate, &DailyValuation> =
+            acct.days.iter().map(|row| (row.date, row)).collect();
+        // Days before the first explicit quote fall back to default_unit_price ($1.00).
+        assert_eq!(by_date[&d(2026, 11, 9)].investment_market_value, dec!(100));
+        assert_eq!(by_date[&d(2026, 11, 9)].value_status, ValueStatus::Complete);
+        assert_eq!(by_date[&d(2026, 11, 10)].investment_market_value, dec!(100));
+        // On/after the explicit quote day, the explicit quote ($1.02) takes precedence.
+        assert_eq!(by_date[&d(2026, 11, 11)].investment_market_value, dec!(102));
+        assert_eq!(by_date[&d(2026, 11, 12)].investment_market_value, dec!(102));
+    }
+
+    #[test]
+    fn default_unit_price_stays_neutral_across_stock_splits() {
+        let ts = |day: NaiveDate| day.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        let split_day = d(2026, 11, 11);
+        let facts = RawFacts {
+            policy: Policy::new(
+                Currency::parse("USD").unwrap(),
+                chrono_tz::UTC,
+                d(2026, 11, 12),
+            ),
+            accounts: vec![RawAccount {
+                id: "acct".into(),
+                currency: "USD".into(),
+                account_type: "SECURITIES".into(),
+                tracking_mode: "HOLDINGS".into(),
+                is_archived: false,
+                cost_basis_method: None,
+            }],
+            assets: vec![RawAsset {
+                id: "unquoted".into(),
+                quote_currency: "USD".into(),
+                kind: "INVESTMENT".into(),
+                instrument_type: None,
+                contract_multiplier: None,
+                alternative: false,
+                default_unit_price: Some(dec!(1)),
+            }],
+            activities: vec![RawActivity {
+                id: "split-1".into(),
+                account_id: "acct".into(),
+                asset_id: Some("unquoted".into()),
+                activity_type: "SPLIT".into(),
+                activity_type_override: None,
+                subtype: None,
+                status: "POSTED".into(),
+                timestamp: ts(split_day),
+                created_at: ts(split_day),
+                quantity: None,
+                unit_price: None,
+                amount: Some(dec!(2)),
+                fee: None,
+                tax: None,
+                currency: "USD".into(),
+                fx_rate: None,
+                source_group_id: None,
+                external_transfer: None,
+                source_system: None,
+                is_user_modified: false,
+                updated_at: ts(split_day),
+            }],
+            quotes: vec![],
+            fx_rates: vec![],
+            observed_snapshots: vec![RawObservedSnapshot {
+                account_id: "acct".into(),
+                date: d(2026, 11, 9),
+                positions: vec![RawObservedPosition {
+                    asset_id: "unquoted".into(),
+                    currency: "USD".into(),
+                    quantity: dec!(100),
+                    average_cost: dec!(2),
+                    total_cost_basis: dec!(200),
+                    cost_basis_account: Some(dec!(200)),
+                    cost_basis_base: Some(dec!(200)),
+                    cost_basis_status: Some(BasisStatus::Complete),
+                }],
+                cash: vec![],
+                cost_basis: dec!(200),
+                net_contribution: dec!(200),
+                net_contribution_base: dec!(200),
+                cash_total_account_currency: Decimal::ZERO,
+                cash_total_base_currency: Decimal::ZERO,
+                uses_default_unit_price_basis: false,
+            }],
+        };
+
+        let normalized = normalize(facts).unwrap();
+        let ledger = compile(&normalized.facts);
+        let range = DateRange {
+            start: d(2026, 11, 9),
+            end: d(2026, 11, 12),
+        };
+        let surfaces = resolve_surfaces(&normalized.facts, range);
+        let resolved = Resolved {
+            facts: &normalized.facts,
+            ledger: &ledger,
+            surfaces: &surfaces,
+            range,
+        };
+        let bundle = project(&ledger, &normalized.facts, &resolved.fx(), None, range).unwrap();
+        let series = value(&ValueInputs {
+            resolved,
+            bundle: &bundle,
+            lots: None,
+        });
+
+        let acct = &series[&AccountId::new("acct")];
+        let by_date: BTreeMap<NaiveDate, &DailyValuation> =
+            acct.days.iter().map(|row| (row.date, row)).collect();
+        // Pre-split 100 shares at current $1 default * 2 split ratio = $200;
+        // post-split 200 shares at $1 default = $200 (split-neutral, 0% phantom return).
+        assert_eq!(by_date[&d(2026, 11, 9)].investment_market_value, dec!(200));
+        assert_eq!(by_date[&d(2026, 11, 10)].investment_market_value, dec!(200));
+        assert_eq!(by_date[&d(2026, 11, 11)].investment_market_value, dec!(200));
+        assert_eq!(by_date[&d(2026, 11, 12)].investment_market_value, dec!(200));
+    }
+
+    #[test]
+    fn default_unit_price_transfer_preserves_degraded_estimate_provenance() {
+        let ts = |day: NaiveDate| day.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        let open_day = d(2026, 11, 9);
+        let transfer_day = d(2026, 11, 10);
+        let facts = RawFacts {
+            policy: Policy::new(
+                Currency::parse("USD").unwrap(),
+                chrono_tz::UTC,
+                d(2026, 11, 12),
+            ),
+            accounts: vec![RawAccount {
+                id: "acct".into(),
+                currency: "USD".into(),
+                account_type: "SECURITIES".into(),
+                tracking_mode: "TRANSACTIONS".into(),
+                is_archived: false,
+                cost_basis_method: None,
+            }],
+            assets: vec![RawAsset {
+                id: "mmf".into(),
+                quote_currency: "USD".into(),
+                kind: "INVESTMENT".into(),
+                instrument_type: None,
+                contract_multiplier: None,
+                alternative: false,
+                default_unit_price: Some(dec!(1)),
+            }],
+            activities: vec![
+                RawActivity {
+                    id: "dep-1".into(),
+                    account_id: "acct".into(),
+                    asset_id: None,
+                    activity_type: "DEPOSIT".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(open_day),
+                    created_at: ts(open_day),
+                    quantity: None,
+                    unit_price: None,
+                    amount: Some(dec!(50)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(open_day),
+                },
+                RawActivity {
+                    id: "txf-in-1".into(),
+                    account_id: "acct".into(),
+                    asset_id: Some("mmf".into()),
+                    activity_type: "TRANSFER_IN".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day),
+                    created_at: ts(transfer_day),
+                    quantity: Some(dec!(100)),
+                    unit_price: Some(dec!(2)),
+                    amount: Some(dec!(200)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: Some(true),
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day),
+                },
+            ],
+            quotes: vec![],
+            fx_rates: vec![],
+            observed_snapshots: vec![],
+        };
+
+        let normalized = normalize(facts).unwrap();
+        let ledger = compile(&normalized.facts);
+        let range = DateRange {
+            start: open_day,
+            end: d(2026, 11, 12),
+        };
+        let surfaces = resolve_surfaces(&normalized.facts, range);
+        let resolved = Resolved {
+            facts: &normalized.facts,
+            ledger: &ledger,
+            surfaces: &surfaces,
+            range,
+        };
+        let bundle = project(&ledger, &normalized.facts, &resolved.fx(), None, range).unwrap();
+        let series = value(&ValueInputs {
+            resolved,
+            bundle: &bundle,
+            lots: None,
+        });
+
+        let acct = &series[&AccountId::new("acct")];
+        let by_date: BTreeMap<NaiveDate, &DailyValuation> =
+            acct.days.iter().map(|row| (row.date, row)).collect();
+        let day = by_date[&transfer_day];
+        assert_eq!(day.flow.inflow_base, dec!(100));
+        assert_eq!(day.flow.source, FlowSource::DefaultUnitPriceFallback);
+        assert!(day.flow.source.is_degraded());
+        assert!(day.flow.source.is_explicit_gross());
+        assert!(!day.flow.source.is_unavailable_for_returns());
+        assert!(day.uses_default_unit_price);
+        assert!(!by_date[&open_day].uses_default_unit_price);
+    }
+
+    #[test]
+    fn value_to_measure_carries_default_unit_price_provenance_to_dashboard_summary() {
+        let day1 = d(2026, 11, 10);
+        let day2 = d(2026, 11, 11);
+
+        let facts = RawFacts {
+            policy: Policy::new(Currency::parse("USD").unwrap(), chrono_tz::UTC, day2),
+            accounts: vec![RawAccount {
+                id: "acct".into(),
+                currency: "USD".into(),
+                tracking_mode: "HOLDINGS".into(),
+                account_type: "SECURITIES".into(),
+                cost_basis_method: None,
+                is_archived: false,
+            }],
+            assets: vec![RawAsset {
+                id: "mmf".into(),
+                quote_currency: "USD".into(),
+                kind: "INVESTMENT".into(),
+                instrument_type: None,
+                contract_multiplier: None,
+                alternative: false,
+                default_unit_price: Some(dec!(1)),
+            }],
+            activities: vec![],
+            quotes: vec![RawQuote {
+                asset_id: "mmf".into(),
+                day: day2,
+                close: dec!(1.02),
+                currency: "USD".into(),
+                source: "YAHOO".into(),
+            }],
+            fx_rates: vec![],
+            observed_snapshots: vec![RawObservedSnapshot {
+                account_id: "acct".into(),
+                date: day1,
+                cash: vec![],
+                cost_basis: dec!(100),
+                net_contribution: dec!(100),
+                net_contribution_base: dec!(100),
+                cash_total_account_currency: Decimal::ZERO,
+                cash_total_base_currency: Decimal::ZERO,
+                uses_default_unit_price_basis: false,
+                positions: vec![RawObservedPosition {
+                    asset_id: "mmf".into(),
+                    currency: "USD".into(),
+                    quantity: dec!(100),
+                    average_cost: dec!(1),
+                    total_cost_basis: dec!(100),
+                    cost_basis_status: Some(BasisStatus::Complete),
+                    cost_basis_account: Some(dec!(100)),
+                    cost_basis_base: Some(dec!(100)),
+                }],
+            }],
+        };
+
+        let engine = crate::Engine::new(facts).unwrap();
+        let range = DateRange {
+            start: day1,
+            end: day2,
+        };
+        let resolved = engine.resolved();
+        let bundle = project(resolved.ledger, resolved.facts, &resolved.fx(), None, range).unwrap();
+        let series = value(&ValueInputs {
+            resolved,
+            bundle: &bundle,
+            lots: None,
+        });
+
+        let acct = &series[&AccountId::new("acct")];
+        assert_eq!(acct.days.len(), 2);
+        assert_eq!(acct.days[0].total_value_base, dec!(100));
+        assert!(acct.days[0].uses_default_unit_price);
+        assert_eq!(acct.days[1].total_value_base, dec!(102));
+        assert!(!acct.days[1].uses_default_unit_price);
+
+        let rejected = BTreeSet::new();
+        let inputs = engine.measure_inputs(
+            &series,
+            &[],
+            &[],
+            &rejected,
+            crate::MeasureProfile::Dashboard,
+        );
+        let perf = crate::measure_account(
+            &inputs,
+            &AccountId::new("acct"),
+            crate::Window {
+                start: Some(day1),
+                end: Some(day2),
+            },
+            crate::MeasureProfile::Dashboard,
+            false,
+        )
+        .unwrap();
+        assert_eq!(perf.summary.amount, Some(dec!(2)));
+        assert_eq!(perf.summary.percent, Some(dec!(0.02)));
+        assert_eq!(
+            perf.data_quality.status,
+            crate::model::QualityStatus::Partial
+        );
+        assert_eq!(perf.summary.quality, crate::model::QualityStatus::Partial);
+        assert!(perf
+            .data_quality
+            .warnings
+            .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+        assert!(perf
+            .summary
+            .reasons
+            .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+    }
+
+    #[test]
+    fn value_to_measure_flags_default_unit_price_used_only_for_transfer_flows() {
+        let open_day = d(2026, 11, 10);
+        let transfer_day = d(2026, 11, 11);
+        let cash_only_day = d(2026, 11, 12);
+        let ts = |day: NaiveDate, hour: u32| day.and_hms_opt(hour, 0, 0).unwrap().and_utc();
+
+        let make_facts = |include_same_day_deposit: bool| {
+            let mut activities = vec![
+                RawActivity {
+                    id: "dep-open".into(),
+                    account_id: "acct".into(),
+                    asset_id: None,
+                    activity_type: "DEPOSIT".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(open_day, 12),
+                    created_at: ts(open_day, 12),
+                    quantity: None,
+                    unit_price: None,
+                    amount: Some(dec!(500)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(open_day, 12),
+                },
+                RawActivity {
+                    id: "txf-in-1".into(),
+                    account_id: "acct".into(),
+                    asset_id: Some("mmf".into()),
+                    activity_type: "TRANSFER_IN".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day, 10),
+                    created_at: ts(transfer_day, 10),
+                    quantity: Some(dec!(100)),
+                    unit_price: None,
+                    amount: None,
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: Some(true),
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day, 10),
+                },
+                RawActivity {
+                    id: "sell-same-day".into(),
+                    account_id: "acct".into(),
+                    asset_id: Some("mmf".into()),
+                    activity_type: "SELL".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day, 15),
+                    created_at: ts(transfer_day, 15),
+                    quantity: Some(dec!(100)),
+                    unit_price: Some(dec!(1.20)),
+                    amount: Some(dec!(120)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day, 15),
+                },
+            ];
+            if include_same_day_deposit {
+                activities.push(RawActivity {
+                    id: "dep-same-day".into(),
+                    account_id: "acct".into(),
+                    asset_id: None,
+                    activity_type: "DEPOSIT".into(),
+                    activity_type_override: None,
+                    subtype: None,
+                    status: "POSTED".into(),
+                    timestamp: ts(transfer_day, 16),
+                    created_at: ts(transfer_day, 16),
+                    quantity: None,
+                    unit_price: None,
+                    amount: Some(dec!(50)),
+                    fee: None,
+                    tax: None,
+                    currency: "USD".into(),
+                    fx_rate: None,
+                    source_group_id: None,
+                    external_transfer: None,
+                    source_system: None,
+                    is_user_modified: false,
+                    updated_at: ts(transfer_day, 16),
+                });
+            }
+            RawFacts {
+                policy: Policy::new(
+                    Currency::parse("USD").unwrap(),
+                    chrono_tz::UTC,
+                    cash_only_day,
+                ),
+                accounts: vec![RawAccount {
+                    id: "acct".into(),
+                    currency: "USD".into(),
+                    tracking_mode: "TRANSACTIONS".into(),
+                    account_type: "SECURITIES".into(),
+                    cost_basis_method: None,
+                    is_archived: false,
+                }],
+                assets: vec![RawAsset {
+                    id: "mmf".into(),
+                    quote_currency: "USD".into(),
+                    kind: "INVESTMENT".into(),
+                    instrument_type: None,
+                    contract_multiplier: None,
+                    alternative: false,
+                    default_unit_price: Some(dec!(1)),
+                }],
+                activities,
+                quotes: vec![],
+                fx_rates: vec![],
+                observed_snapshots: vec![],
+            }
+        };
+
+        for (include_same_day_deposit, expected_flow_source) in [
+            (false, FlowSource::DefaultUnitPriceFallback),
+            (true, FlowSource::Mixed),
+        ] {
+            let engine = crate::Engine::new(make_facts(include_same_day_deposit)).unwrap();
+            let range = DateRange {
+                start: open_day,
+                end: cash_only_day,
+            };
+            let resolved = engine.resolved();
+            let bundle =
+                project(resolved.ledger, resolved.facts, &resolved.fx(), None, range).unwrap();
+            let series = value(&ValueInputs {
+                resolved,
+                bundle: &bundle,
+                lots: None,
+            });
+
+            let acct = &series[&AccountId::new("acct")];
+            // Position is sold flat on transfer_day, so no closing valuation row uses default price.
+            assert!(acct.days.iter().all(|day| !day.uses_default_unit_price));
+            assert_eq!(acct.days[1].flow.source, expected_flow_source);
+
+            let rejected = BTreeSet::new();
+            let inputs = engine.measure_inputs(
+                &series,
+                &[],
+                &bundle.disposals,
+                &rejected,
+                crate::MeasureProfile::Dashboard,
+            );
+
+            // Period including the transfer flow reports the $20 gain AND flags DefaultUnitPriceFallback.
+            let perf = crate::measure_account(
+                &inputs,
+                &AccountId::new("acct"),
+                crate::Window {
+                    start: Some(open_day),
+                    end: Some(transfer_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(perf.summary.amount, Some(dec!(20)));
+            assert_eq!(
+                perf.data_quality.status,
+                crate::model::QualityStatus::Partial
+            );
+            assert!(perf
+                .data_quality
+                .warnings
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+            assert!(perf
+                .summary
+                .reasons
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+
+            // Scoped read over the same account also flags DefaultUnitPriceFallback.
+            let scoped = crate::measure_scope(
+                &inputs,
+                "all",
+                &[AccountId::new("acct")],
+                crate::Window {
+                    start: Some(open_day),
+                    end: Some(transfer_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(scoped.summary.amount, Some(dec!(20)));
+            assert!(scoped
+                .data_quality
+                .warnings
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+            assert!(scoped
+                .summary
+                .reasons
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+
+            // Later cash-only window (transfer_day close -> cash_only_day close) does NOT depend
+            // on the transfer flow and stays Ok without DefaultUnitPriceFallback.
+            let later = crate::measure_account(
+                &inputs,
+                &AccountId::new("acct"),
+                crate::Window {
+                    start: Some(transfer_day),
+                    end: Some(cash_only_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(later.summary.amount, Some(dec!(0)));
+            assert_eq!(later.data_quality.status, crate::model::QualityStatus::Ok);
+            assert!(!later
+                .data_quality
+                .warnings
+                .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+        }
+    }
+
+    #[test]
+    fn value_to_measure_flags_default_unit_price_on_external_portion_of_paired_transfer() {
+        let open_day = d(2026, 11, 10);
+        let transfer_day = d(2026, 11, 11);
+        let ts = |day: NaiveDate, hour: u32| day.and_hms_opt(hour, 0, 0).unwrap().and_utc();
+
+        // Case 1: sender only held 40 units (bought on transfer_day for $40 cash so day 1
+        // has no default-priced closing position), transfers 100 units to receiver (paired),
+        // receiver sells all 100 units same day for $120 cash and deposits $50 cash (Mixed).
+        // Scope netting removes only the 40-unit ($40) sender share; the remaining $60
+        // external inflow is priced at the $1 default unit price and produces a $20 gain.
+        //
+        // Case 2: sender held all 100 units (bought on transfer_day for $100 cash), so the
+        // entire 100-unit paired transfer nets to $0 inside [sender, receiver] and the $20
+        // gain comes purely from cash buy ($100) and cash sell ($120) with no default price.
+        for (sender_bought_qty, expected_warning) in [(dec!(40), true), (dec!(100), false)] {
+            let facts = RawFacts {
+                policy: Policy::new(
+                    Currency::parse("USD").unwrap(),
+                    chrono_tz::UTC,
+                    transfer_day,
+                ),
+                accounts: vec![
+                    RawAccount {
+                        id: "sender".into(),
+                        currency: "USD".into(),
+                        tracking_mode: "TRANSACTIONS".into(),
+                        account_type: "SECURITIES".into(),
+                        cost_basis_method: None,
+                        is_archived: false,
+                    },
+                    RawAccount {
+                        id: "receiver".into(),
+                        currency: "USD".into(),
+                        tracking_mode: "TRANSACTIONS".into(),
+                        account_type: "SECURITIES".into(),
+                        cost_basis_method: None,
+                        is_archived: false,
+                    },
+                ],
+                assets: vec![RawAsset {
+                    id: "mmf".into(),
+                    quote_currency: "USD".into(),
+                    kind: "INVESTMENT".into(),
+                    instrument_type: None,
+                    contract_multiplier: None,
+                    alternative: false,
+                    default_unit_price: Some(dec!(1)),
+                }],
+                activities: vec![
+                    RawActivity {
+                        id: "sender-open".into(),
+                        account_id: "sender".into(),
+                        asset_id: None,
+                        activity_type: "DEPOSIT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(open_day, 10),
+                        created_at: ts(open_day, 10),
+                        quantity: None,
+                        unit_price: None,
+                        amount: Some(dec!(500)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(open_day, 10),
+                    },
+                    RawActivity {
+                        id: "receiver-open".into(),
+                        account_id: "receiver".into(),
+                        asset_id: None,
+                        activity_type: "DEPOSIT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(open_day, 10),
+                        created_at: ts(open_day, 10),
+                        quantity: None,
+                        unit_price: None,
+                        amount: Some(dec!(500)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(open_day, 10),
+                    },
+                    RawActivity {
+                        id: "sender-buy".into(),
+                        account_id: "sender".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "BUY".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 9),
+                        created_at: ts(transfer_day, 9),
+                        quantity: Some(sender_bought_qty),
+                        unit_price: Some(dec!(1)),
+                        amount: Some(sender_bought_qty),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 9),
+                    },
+                    RawActivity {
+                        id: "txf-out".into(),
+                        account_id: "sender".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "TRANSFER_OUT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 10),
+                        created_at: ts(transfer_day, 10),
+                        quantity: Some(dec!(100)),
+                        unit_price: None,
+                        amount: None,
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: Some("pair-1".into()),
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 10),
+                    },
+                    RawActivity {
+                        id: "txf-in".into(),
+                        account_id: "receiver".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "TRANSFER_IN".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 11),
+                        created_at: ts(transfer_day, 11),
+                        quantity: Some(dec!(100)),
+                        unit_price: None,
+                        amount: None,
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: Some("pair-1".into()),
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 11),
+                    },
+                    RawActivity {
+                        id: "receiver-sell".into(),
+                        account_id: "receiver".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "SELL".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 14),
+                        created_at: ts(transfer_day, 14),
+                        quantity: Some(dec!(100)),
+                        unit_price: Some(dec!(1.20)),
+                        amount: Some(dec!(120)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 14),
+                    },
+                    RawActivity {
+                        id: "receiver-cash-dep".into(),
+                        account_id: "receiver".into(),
+                        asset_id: None,
+                        activity_type: "DEPOSIT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 15),
+                        created_at: ts(transfer_day, 15),
+                        quantity: None,
+                        unit_price: None,
+                        amount: Some(dec!(50)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 15),
+                    },
+                ],
+                quotes: vec![],
+                fx_rates: vec![],
+                observed_snapshots: vec![],
+            };
+
+            let engine = crate::Engine::new(facts).unwrap();
+            let range = DateRange {
+                start: open_day,
+                end: transfer_day,
+            };
+            let resolved = engine.resolved();
+            let bundle =
+                project(resolved.ledger, resolved.facts, &resolved.fx(), None, range).unwrap();
+            let series = value(&ValueInputs {
+                resolved,
+                bundle: &bundle,
+                lots: None,
+            });
+            // Neither account holds an open position at any day's close.
+            for acct in series.values() {
+                assert!(acct.days.iter().all(|day| !day.uses_default_unit_price));
+            }
+            assert_eq!(
+                series[&AccountId::new("receiver")].days[1].flow.source,
+                FlowSource::Mixed
+            );
+
+            let rejected = BTreeSet::new();
+            let inputs = engine.measure_inputs(
+                &series,
+                &[],
+                &bundle.disposals,
+                &rejected,
+                crate::MeasureProfile::Dashboard,
+            );
+            let scope = [AccountId::new("sender"), AccountId::new("receiver")];
+            let scoped = crate::measure_scope(
+                &inputs,
+                "all",
+                &scope,
+                crate::Window {
+                    start: Some(open_day),
+                    end: Some(transfer_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(scoped.summary.amount, Some(dec!(20)));
+            assert_eq!(
+                scoped
+                    .data_quality
+                    .warnings
+                    .contains(&crate::model::QualityNote::DefaultUnitPriceFallback),
+                expected_warning
+            );
+            assert_eq!(
+                scoped
+                    .summary
+                    .reasons
+                    .contains(&crate::model::QualityNote::DefaultUnitPriceFallback),
+                expected_warning
+            );
+        }
     }
 }

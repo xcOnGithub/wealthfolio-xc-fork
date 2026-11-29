@@ -357,3 +357,26 @@ it.each([null, 0])(
     );
   },
 );
+
+it("omits inferred default-unit-price cost basis when saving a snapshot after editing another holding", async () => {
+  const save = vi.mocked(saveManualHoldings);
+  save.mockClear();
+  save.mockResolvedValue(undefined);
+  renderHoldings([
+    makeHolding({
+      costBasis: { local: 100, base: 100 },
+      costBasisFromDefaultUnitPrice: true,
+    }),
+    holdingFor("MSFT"),
+  ]);
+  expect(screen.getByTestId("holding-average-cost-AAPL")).toHaveValue("");
+  expect(screen.getByTestId("holding-total-cost-AAPL")).toHaveValue("");
+
+  fireEvent.change(screen.getByTestId("holding-total-cost-MSFT"), { target: { value: "500" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+  expect(
+    save.mock.calls[0][1].find((holding) => holding.assetId === "AAPL")?.averageCost,
+  ).toBeUndefined();
+});

@@ -146,6 +146,10 @@ pub struct Holding {
     // Current valuation
     pub market_value: MonetaryValue,
     pub cost_basis: Option<MonetaryValue>,
+    /// True when `cost_basis` was synthesized from the asset's `defaultUnitPrice`
+    /// fallback rather than recorded on the underlying snapshot or lot book.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_basis_from_default_unit_price: bool,
     pub price: Option<Decimal>,
 
     /// Purchase price from asset metadata (for alternative assets).
@@ -223,6 +227,8 @@ pub struct HoldingListItem {
     pub fx_rate: Option<Decimal>,
     pub market_value: MonetaryValue,
     pub cost_basis: Option<MonetaryValue>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_basis_from_default_unit_price: bool,
     pub price: Option<Decimal>,
     pub unrealized_gain: Option<MonetaryValue>,
     pub unrealized_gain_pct: Option<Decimal>,
@@ -286,6 +292,7 @@ impl From<Holding> for HoldingListItem {
             fx_rate: holding.fx_rate,
             market_value: holding.market_value,
             cost_basis: holding.cost_basis,
+            cost_basis_from_default_unit_price: holding.cost_basis_from_default_unit_price,
             price: holding.price,
             unrealized_gain: holding.unrealized_gain,
             unrealized_gain_pct: holding.unrealized_gain_pct,

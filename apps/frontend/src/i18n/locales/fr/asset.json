@@ -273,6 +273,13 @@
     "search_exchanges": "Rechercher des bourses...",
     "contract_multiplier": "Multiplicateur du contrat",
     "contract_multiplier_hint": "Chaque contrat représente ce nombre d'unités sous-jacentes. Laissez vide pour utiliser la valeur standard de {{default}}.",
+    "default_unit_price": "Prix unitaire par défaut",
+    "default_unit_price_hint": "Prix unitaire de secours (par ex. 1 pour les fonds monétaires) utilisé en l'absence de cours ou de coût de base. Les cours et coûts explicites ont toujours la priorité.",
+    "default_unit_price_positive": "Le prix unitaire par défaut doit être supérieur à 0",
+    "default_unit_price_max": "Le prix unitaire par défaut est trop élevé",
+    "default_price_badge": "Par défaut",
+    "use_par_default": "Utiliser le pair {{default}}",
+    "clear_default_unit_price": "Effacer",
     "maturity_date": "Date d’échéance",
     "coupon_rate": "Taux du coupon (%)",
     "coupon_frequency": "Fréquence du coupon",
@@ -315,7 +322,12 @@
       "bond": "Obligation",
       "option": "Option",
       "metal": "Métal (matière première)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "La devise est passée de {{from}} à {{to}}. Confirmez ou mettez à jour ce prix unitaire par défaut avant d’enregistrer.",
+    "default_unit_price_currency_confirm_error": "Le prix unitaire par défaut a été saisi en {{from}}. Confirmez-le, modifiez-le ou effacez-le pour {{to}} avant d’enregistrer.",
+    "confirm_default_unit_price_currency": "Conserver en {{currency}}",
+    "default_unit_price_currency_review_hint": "Le prix unitaire par défaut doit être vérifié pour {{to}}.",
+    "review_default_unit_price": "Vérifier"
   },
   "assetForm": {
     "symbol": "Symbole",

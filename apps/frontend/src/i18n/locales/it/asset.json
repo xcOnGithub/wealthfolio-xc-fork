@@ -273,6 +273,13 @@
     "search_exchanges": "Cerca borse...",
     "contract_multiplier": "Moltiplicatore del contratto",
     "contract_multiplier_hint": "Ogni contratto rappresenta questo numero di unità sottostanti. Lascia vuoto per usare il valore standard {{default}}.",
+    "default_unit_price": "Prezzo unitario predefinito",
+    "default_unit_price_hint": "Prezzo unitario di riserva (es. 1 per fondi equivalenti di liquidità) usato in assenza di quotazione o costo di carico. Quotazioni e costi espliciti hanno sempre la precedenza.",
+    "default_unit_price_positive": "Il prezzo unitario predefinito deve essere maggiore di 0",
+    "default_unit_price_max": "Il prezzo unitario predefinito è troppo alto",
+    "default_price_badge": "Predefinito",
+    "use_par_default": "Usa parità {{default}}",
+    "clear_default_unit_price": "Cancella",
     "maturity_date": "Data di scadenza",
     "coupon_rate": "Tasso della cedola (%)",
     "coupon_frequency": "Frequenza della cedola",
@@ -315,7 +322,12 @@
       "bond": "Obbligazione",
       "option": "Opzione",
       "metal": "Metallo (Materia prima)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "La valuta è cambiata da {{from}} a {{to}}. Conferma o aggiorna questo prezzo unitario predefinito prima di salvare.",
+    "default_unit_price_currency_confirm_error": "Il prezzo unitario predefinito è stato inserito in {{from}}. Confermalo, aggiornalo o rimuovilo per {{to}} prima di salvare.",
+    "confirm_default_unit_price_currency": "Mantieni in {{currency}}",
+    "default_unit_price_currency_review_hint": "Il prezzo unitario predefinito richiede verifica per {{to}}.",
+    "review_default_unit_price": "Verifica"
   },
   "assetForm": {
     "symbol": "Simbolo",

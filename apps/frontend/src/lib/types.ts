@@ -902,6 +902,8 @@ export interface Holding {
   fxRate?: number | null;
   marketValue: MonetaryValue;
   costBasis?: MonetaryValue | null;
+  /** True when costBasis was synthesized from metadata.defaultUnitPrice rather than recorded. */
+  costBasisFromDefaultUnitPrice?: boolean;
   price?: number | null;
   unrealizedGain?: MonetaryValue | null;
   unrealizedGainPct?: number | null;
@@ -1255,6 +1257,7 @@ export interface AccountValuation {
     | "UNKNOWN"
     | "CASH_AMOUNT"
     | "QUOTE_DERIVED_MARKET_VALUE"
+    | "DEFAULT_UNIT_PRICE_FALLBACK"
     | "COST_BASIS_FALLBACK"
     | "REMOVED_LOT_BASIS_FALLBACK"
     | "LEGACY_ACTIVITY_AMOUNT_FALLBACK"

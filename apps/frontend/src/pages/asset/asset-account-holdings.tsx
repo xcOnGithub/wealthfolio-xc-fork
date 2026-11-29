@@ -388,7 +388,7 @@ export function AssetSnapshotHistory({
           quantity: String(h.quantity),
           currency: h.localCurrency,
           averageCost:
-            h.costBasis?.local != null && h.quantity !== 0
+            h.costBasis?.local != null && h.quantity !== 0 && !h.costBasisFromDefaultUnitPrice
               ? String(h.costBasis.local / h.quantity)
               : undefined,
         }));

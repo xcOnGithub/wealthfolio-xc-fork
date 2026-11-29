@@ -177,7 +177,7 @@ impl FactSources {
             .filter(|a| closure.contains(&a.id) && a.tracking_mode == TrackingMode::Holdings)
         {
             if let Some(first) = self.first_observed_snapshot(&account.id, as_of)? {
-                observed_snapshots.push(raw_observed_snapshot(&first));
+                observed_snapshots.push(raw_observed_snapshot(&first, false));
             }
         }
 
@@ -285,6 +285,7 @@ pub(crate) fn raw_asset(a: &crate::assets::Asset) -> RawAsset {
             .map(|t| t.as_db_str().to_string()),
         contract_multiplier: Some(a.contract_multiplier()),
         alternative: a.kind.is_alternative(),
+        default_unit_price: a.default_unit_price(),
     }
 }
 
@@ -340,6 +341,7 @@ pub(super) fn raw_fx_rate(r: &crate::fx::ExchangeRate) -> RawFxRate {
 /// which differs per load.
 pub(super) fn raw_observed_snapshot(
     snapshot: &crate::portfolio::snapshot::AccountStateSnapshot,
+    uses_default_unit_price_basis: bool,
 ) -> RawObservedSnapshot {
     let mut positions: Vec<RawObservedPosition> = snapshot
         .positions
@@ -385,6 +387,7 @@ pub(super) fn raw_observed_snapshot(
         net_contribution_base: snapshot.net_contribution_base,
         cash_total_account_currency: snapshot.cash_total_account_currency,
         cash_total_base_currency: snapshot.cash_total_base_currency,
+        uses_default_unit_price_basis,
     }
 }
 
@@ -666,6 +669,10 @@ pub fn load(
         as_of,
     )?;
 
+    let assets_by_id: std::collections::HashMap<String, crate::assets::Asset> = asset_rows
+        .iter()
+        .map(|a| (a.id.clone(), a.clone()))
+        .collect();
     let needs_statement_basis = deps.statements.is_some()
         && account_snapshots.iter().any(|(_, snaps)| {
             snaps.iter().any(|s| {
@@ -675,7 +682,22 @@ pub fn load(
                     })
             })
         });
-    let grouped_splits = if needs_statement_basis {
+    let needs_default_unit_price_basis = account_snapshots.iter().any(|(_, snaps)| {
+        snaps.iter().any(|s| {
+            s.source != SnapshotSource::Calculated
+                && s.positions.values().any(|p| {
+                    !p.is_alternative
+                        && p.quantity > rust_decimal::Decimal::ZERO
+                        && p.basis_status()
+                            == crate::portfolio::economic_events::BasisStatus::Unknown
+                        && assets_by_id
+                            .get(&p.asset_id)
+                            .and_then(crate::assets::Asset::default_unit_price)
+                            .is_some()
+                })
+        })
+    });
+    let grouped_splits = if needs_statement_basis || needs_default_unit_price_basis {
         engine::group_splits(
             activities
                 .iter()
@@ -728,7 +750,16 @@ pub fn load(
                 }
             }
         }
-        observed_snapshots.extend(snaps.iter().map(raw_observed_snapshot));
+        for snap in &mut snaps {
+            let uses_default_unit_price_basis =
+                crate::portfolio::snapshot::apply_default_unit_price_basis_to_snapshot_with_splits(
+                    snap,
+                    &assets_by_id,
+                    &grouped_splits,
+                    as_of,
+                );
+            observed_snapshots.push(raw_observed_snapshot(snap, uses_default_unit_price_basis));
+        }
     }
 
     let fx_rows = deps.fx_rates.get_historical_exchange_rates()?;
@@ -812,7 +843,7 @@ mod plaid_basis_tests {
             };
             let snapshot: AccountStateSnapshot =
                 serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
-            let raw = raw_observed_snapshot(&snapshot);
+            let raw = raw_observed_snapshot(&snapshot, false);
             assert_eq!(
                 raw.positions[0].cost_basis_status.map(|s| format!("{s:?}")),
                 status.map(|s| format!("{s:?}"))

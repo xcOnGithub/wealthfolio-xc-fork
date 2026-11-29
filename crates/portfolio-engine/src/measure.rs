@@ -16,7 +16,7 @@ use rust_decimal_macros::dec;
 use crate::arith;
 use crate::error::EngineError;
 use crate::model::*;
-use crate::value::{aggregate_scope, has_started, Window};
+use crate::value::{aggregate_scope, has_started, has_surviving_default_unit_price_flow, Window};
 
 const DAYS_PER_YEAR: Decimal = dec!(365.25);
 const MIN_ANNUALIZATION_DAYS: i64 = 30;
@@ -292,6 +292,11 @@ pub fn measure_account(
     let holdings = inputs.tracking(account) == TrackingMode::Holdings;
     let baseline =
         inputs.attribution_baseline(holdings, window.start, std::slice::from_ref(account));
+    let has_default_unit_price_flow = has_default_unit_price_external_flow(
+        &inputs.effects,
+        std::slice::from_ref(account),
+        &history,
+    );
     let mut result = performance_core(
         &history,
         holdings,
@@ -300,6 +305,7 @@ pub fn measure_account(
         include_series,
         profile,
         inputs.account_is_base(account),
+        has_default_unit_price_flow,
         inputs.base(),
     );
     result.scope = account.as_str().to_string();
@@ -391,6 +397,8 @@ pub fn measure_scope(
     }
 
     let baseline = inputs.attribution_baseline(has_holdings, window.start, scope);
+    let has_default_unit_price_flow =
+        has_default_unit_price_external_flow(&inputs.effects, scope, &history);
     let mut result = performance_core(
         &history,
         has_holdings,
@@ -399,6 +407,7 @@ pub fn measure_scope(
         include_series,
         profile,
         true,
+        has_default_unit_price_flow,
         base,
     );
     result.scope = scope_id.to_string();
@@ -418,6 +427,21 @@ pub fn measure_scope(
     Ok(result)
 }
 
+/// Whether any non-holdings external flow inside the measured return window
+/// (`history[1..]`) was priced with an asset's `defaultUnitPrice` fallback and
+/// survived scope netting, including days where `FlowSource::combine` merged it
+/// into `Mixed` and paired transfers whose sender held fewer units than sent.
+fn has_default_unit_price_external_flow(
+    effects: &Effects,
+    scope: &[AccountId],
+    history: &[DailyValuation],
+) -> bool {
+    let (Some(first), Some(last)) = (history.first(), history.last()) else {
+        return false;
+    };
+    has_surviving_default_unit_price_flow(effects, scope, first.date, last.date)
+}
+
 // ------------------------------------------------------------ core math
 
 /// Legacy `compute_account_performance_with_flow_basis` (base currency).
@@ -430,6 +454,7 @@ fn performance_core(
     include_series: bool,
     profile: MeasureProfile,
     account_is_base: bool,
+    has_default_unit_price_flow: bool,
     currency: &Currency,
 ) -> PerformanceResult {
     debug_assert!(history.len() >= 2);
@@ -662,6 +687,16 @@ fn performance_core(
     };
 
     let mut warnings = flow_quality_warnings(&flows);
+    if history.iter().any(|day| day.uses_default_unit_price)
+        || has_default_unit_price_flow
+        || flows.iter().any(|flow| {
+            flow.source == FlowSource::DefaultUnitPriceFallback
+                && !(flow.inflow.is_zero() && flow.outflow.is_zero())
+        })
+        || (holdings && start_opt.is_none() && end_point.uses_default_unit_price_basis)
+    {
+        warnings.push(QualityNote::DefaultUnitPriceFallback);
+    }
     if holdings && start_opt.is_some() && has_estimated_holdings_flows(&flows) {
         warnings.push(QualityNote::HoldingsFlowsEstimated);
     }
@@ -2466,6 +2501,16 @@ fn mixed_scope_performance(
             } else {
                 holdings_return(start_point, end_point, &flows, is_all_time)
             };
+            if history.iter().any(|day| day.uses_default_unit_price)
+                || (!is_all_time
+                    && flows.iter().any(|flow| {
+                        flow.source == FlowSource::DefaultUnitPriceFallback
+                            && !(flow.inflow.is_zero() && flow.outflow.is_zero())
+                    }))
+                || (is_all_time && end_point.uses_default_unit_price_basis)
+            {
+                warnings.push(QualityNote::DefaultUnitPriceFallback);
+            }
             if !is_all_time && has_estimated_holdings_flows(&flows) {
                 warnings.push(QualityNote::MixedHoldingsFlowsEstimated {
                     account: component.account.as_str().to_string(),
@@ -2499,6 +2544,11 @@ fn mixed_scope_performance(
                 window.start,
                 std::slice::from_ref(&component.account),
             );
+            let has_default_unit_price_flow = has_default_unit_price_external_flow(
+                &inputs.effects,
+                std::slice::from_ref(&component.account),
+                history,
+            );
             let mut component_result = performance_core(
                 history,
                 false,
@@ -2507,6 +2557,7 @@ fn mixed_scope_performance(
                 false,
                 component_profile,
                 inputs.account_is_base(&component.account),
+                has_default_unit_price_flow,
                 base,
             );
             component_result.scope = component.account.as_str().to_string();
@@ -2605,7 +2656,13 @@ fn build_mixed_result(
     for component in &metrics {
         actual_start = actual_start.min(component.start_date);
         actual_end = actual_end.max(component.end_date);
-        warnings.extend(component.warnings.iter().cloned());
+        for warning in &component.warnings {
+            if !matches!(warning, QualityNote::DefaultUnitPriceFallback)
+                || !warnings.contains(warning)
+            {
+                warnings.push(warning.clone());
+            }
+        }
         reasons.extend(component.reasons.iter().cloned());
         let amount_available = component.amount.is_some();
         if let Some(amount) = component.amount {
@@ -3010,6 +3067,8 @@ mod tests {
             performance_eligible_value_base: total,
             value_status: ValueStatus::Complete,
             basis_status: BasisStatus::default(),
+            uses_default_unit_price: false,
+            uses_default_unit_price_basis: false,
             flow: DailyFlow::default(),
         }
     }
@@ -3026,6 +3085,7 @@ mod tests {
                 false,
                 MeasureProfile::Full,
                 true,
+                false,
                 &currency,
             )
             .risk
@@ -3102,6 +3162,7 @@ mod tests {
             false,
             MeasureProfile::Full,
             true,
+            false,
             &currency,
         )
     }
@@ -3132,5 +3193,132 @@ mod tests {
             .data_quality
             .warnings
             .contains(&QualityNote::NetContributionFlows));
+    }
+
+    #[test]
+    fn default_unit_price_valuation_flags_dashboard_and_full_performance_as_partial() {
+        let mut day1 = row("2026-05-01", dec!(100));
+        day1.uses_default_unit_price = true;
+        let day2 = row("2026-05-02", dec!(102));
+        let day3 = row("2026-05-03", dec!(104));
+        let currency = Currency::parse("USD").unwrap();
+
+        // Transition from $1 default on day 1 to $1.02 stored quote on day 2:
+        // dashboard summary still computes $2 / 2% but marks quality Partial
+        // with a DefaultUnitPriceFallback pricing warning.
+        let mut dashboard = performance_core(
+            &[day1.clone(), day2.clone()],
+            false,
+            Some(day1.date),
+            Baseline::PeriodStart,
+            false,
+            MeasureProfile::Dashboard,
+            true,
+            false,
+            &currency,
+        );
+        apply_dashboard_amount(&mut dashboard, &[day1.clone(), day2.clone()], false);
+        assert_eq!(dashboard.summary.amount, Some(dec!(2)));
+        assert_eq!(dashboard.summary.percent, Some(dec!(0.02)));
+        assert_eq!(dashboard.data_quality.status, QualityStatus::Partial);
+        assert_eq!(dashboard.summary.quality, QualityStatus::Partial);
+        assert!(dashboard
+            .data_quality
+            .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+        assert!(dashboard
+            .summary
+            .reasons
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+
+        // Window containing only observed quotes (day 2 -> day 3) remains Ok
+        // with no fallback warning.
+        let mut observed_only = performance_core(
+            &[day2.clone(), day3.clone()],
+            false,
+            Some(day2.date),
+            Baseline::PeriodStart,
+            false,
+            MeasureProfile::Dashboard,
+            true,
+            false,
+            &currency,
+        );
+        apply_dashboard_amount(&mut observed_only, &[day2, day3], false);
+        assert_eq!(observed_only.data_quality.status, QualityStatus::Ok);
+        assert_eq!(observed_only.summary.quality, QualityStatus::Ok);
+        assert!(!observed_only
+            .data_quality
+            .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+    }
+
+    #[test]
+    fn all_time_holdings_return_flags_inferred_default_unit_price_cost_basis() {
+        let mut day1 = row("2026-05-01", dec!(101));
+        day1.book_basis = dec!(100);
+        day1.book_basis_base = dec!(100);
+        day1.basis_status = BasisStatus::Complete;
+        day1.uses_default_unit_price = false;
+        day1.uses_default_unit_price_basis = true;
+
+        let mut day2 = row("2026-05-02", dec!(102));
+        day2.book_basis = dec!(100);
+        day2.book_basis_base = dec!(100);
+        day2.basis_status = BasisStatus::Complete;
+        day2.uses_default_unit_price = false;
+        day2.uses_default_unit_price_basis = true;
+
+        let currency = Currency::parse("USD").unwrap();
+
+        // All-time holdings return ($102 market value - $100 inferred basis = $2 / 2%)
+        // uses inferred cost basis, so it must carry DefaultUnitPriceFallback even
+        // though every day's market price came from real quotes.
+        let mut all_time = performance_core(
+            &[day1.clone(), day2.clone()],
+            true,
+            None,
+            Baseline::PeriodStart,
+            false,
+            MeasureProfile::Dashboard,
+            true,
+            false,
+            &currency,
+        );
+        apply_dashboard_amount(&mut all_time, &[day1.clone(), day2.clone()], true);
+        assert_eq!(all_time.summary.amount, Some(dec!(2)));
+        assert_eq!(all_time.summary.percent, Some(dec!(0.02)));
+        assert_eq!(all_time.data_quality.status, QualityStatus::Partial);
+        assert!(all_time
+            .data_quality
+            .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+        assert!(all_time
+            .summary
+            .reasons
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+
+        // Windowed holdings return (day 1 -> day 2) depends only on observed market
+        // prices ($101 -> $102), not ending book basis, so it stays Ok without warning.
+        let mut windowed = performance_core(
+            &[day1.clone(), day2.clone()],
+            true,
+            Some(day1.date),
+            Baseline::PeriodStart,
+            false,
+            MeasureProfile::Dashboard,
+            true,
+            false,
+            &currency,
+        );
+        apply_dashboard_amount(&mut windowed, &[day1, day2], true);
+        assert!(!windowed
+            .data_quality
+            .warnings
+            .contains(&QualityNote::DefaultUnitPriceFallback));
+        assert!(!windowed
+            .summary
+            .reasons
+            .contains(&QualityNote::DefaultUnitPriceFallback));
     }
 }

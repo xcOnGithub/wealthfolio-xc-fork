@@ -112,5 +112,7 @@
     "unavailable": "Das ausgewählte Portfolio ist nicht mehr verfügbar. Alle Konten werden angezeigt.",
     "load_error": "Das ausgewählte Portfolio konnte nicht geladen werden.",
     "empty": "In diesem Portfolio gibt es keine Konten zum Anzeigen."
-  }
+  },
+  "default_price_estimate_badge": "Verwendet Standardpreis",
+  "default_price_estimate_notice": "Enthält Bewertungen oder Einstandskosten mit dem Standard-Stückpreis eines Vermögenswerts, da kein historischer Kurs oder erfasster Einstandswert verfügbar war; Renditen können angenommene Preise widerspiegeln."
 }

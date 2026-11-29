@@ -282,6 +282,7 @@ impl Scenario {
                         .then(|| a.instrument_type.clone()),
                     contract_multiplier: a.contract_multiplier.map(|d| d.0),
                     alternative: a.alternative,
+                    default_unit_price: None,
                 })
                 .collect(),
             activities: self
@@ -388,6 +389,7 @@ impl Scenario {
                             .map(|(_, amount)| amount.0)
                             .sum(),
                         cash_total_base_currency: Decimal::ZERO,
+                        uses_default_unit_price_basis: false,
                         positions,
                         cash: s.cash.iter().map(|(c, a)| (c.clone(), a.0)).collect(),
                     }

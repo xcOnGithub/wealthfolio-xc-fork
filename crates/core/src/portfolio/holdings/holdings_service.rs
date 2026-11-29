@@ -196,6 +196,7 @@ struct AssetInfo {
     kind: AssetKind,
     metadata: Option<Value>,
     purchase_price: Option<Decimal>,
+    contract_multiplier: Decimal,
 }
 
 fn is_expired_option(
@@ -569,6 +570,7 @@ impl HoldingsService {
                     classifications: None,
                 };
 
+                let contract_multiplier = asset.contract_multiplier();
                 let asset_info = AssetInfo {
                     instrument,
                     instrument_symbol: asset.instrument_symbol.clone(),
@@ -576,6 +578,7 @@ impl HoldingsService {
                     kind: asset.kind,
                     metadata,
                     purchase_price,
+                    contract_multiplier,
                 };
                 (asset.id, asset_info)
             })
@@ -670,7 +673,13 @@ impl HoldingsService {
                 quantity: snapshot_pos.quantity,
                 open_date: Some(snapshot_pos.inception_date),
                 lots,
-                contract_multiplier: snapshot_pos.contract_multiplier,
+                contract_multiplier: if latest_snapshot.source
+                    == snapshot::SnapshotSource::Calculated
+                {
+                    snapshot_pos.contract_multiplier
+                } else {
+                    asset_info.contract_multiplier
+                },
                 local_currency: display_currency.to_string(),
                 base_currency: base_currency.to_string(),
                 translate_observed_basis: latest_snapshot.source
@@ -678,6 +687,10 @@ impl HoldingsService {
                 fx_rate: None,
                 market_value: MonetaryValue::unavailable(),
                 cost_basis: snapshot_pos.known_cost_basis().map(|_| basis),
+                cost_basis_from_default_unit_price: captured
+                    .default_unit_price_basis_positions
+                    .get(account_id)
+                    .is_some_and(|assets| assets.contains(&snapshot_pos.asset_id)),
                 price: None,
                 purchase_price: asset_info.purchase_price,
                 unrealized_gain: None,
@@ -742,6 +755,7 @@ impl HoldingsService {
                     Some(amount),
                     super::holdings_accounting::recorded(Some(amount), currency, base_currency),
                 )),
+                cost_basis_from_default_unit_price: false,
                 price: Some(dec!(1.0)),
                 purchase_price: None,
                 unrealized_gain: Some(MonetaryValue::zero()),
@@ -850,8 +864,11 @@ fn merge_holdings(all_holdings: Vec<Holding>, aggregated_account_id: &str) -> Re
                     && acc.holding_type == HoldingType::Security
                     && (acc.cost_basis.is_none() || holding.cost_basis.is_none());
                 add_optional_monetary(&mut acc.cost_basis, &holding.cost_basis);
+                acc.cost_basis_from_default_unit_price |=
+                    holding.cost_basis_from_default_unit_price;
                 if unknown_basis {
                     acc.cost_basis = None;
+                    acc.cost_basis_from_default_unit_price = false;
                 }
                 add_optional_monetary(&mut acc.unrealized_gain, &holding.unrealized_gain);
                 add_optional_monetary(&mut acc.realized_gain, &holding.realized_gain);
@@ -919,7 +936,7 @@ fn merge_holdings(all_holdings: Vec<Holding>, aggregated_account_id: &str) -> Re
             h.day_change_pct = h
                 .day_change
                 .as_ref()
-                .and_then(|v| v.base.map(|amount| amount / exposure));
+                .and_then(|v| v.base.and_then(|amount| amount.checked_div(exposure)));
         } else {
             h.day_change_pct = None;
         }
@@ -937,7 +954,9 @@ pub(super) fn gain_pct(
     let basis = basis.into()?;
     let exposure = basis.abs();
     if exposure > Decimal::ZERO {
-        Some((amount / exposure).round_dp(DECIMAL_PRECISION))
+        amount
+            .checked_div(exposure)
+            .map(|pct| pct.round_dp(DECIMAL_PRECISION))
     } else if amount.is_zero() {
         Some(Decimal::ZERO)
     } else {
@@ -1126,18 +1145,24 @@ fn extract_purchase_price(metadata: &Value) -> Option<Decimal> {
 }
 
 fn apply_portfolio_weights(_account_id: &str, holdings: &mut [Holding]) {
-    let total: Option<Decimal> = holdings
-        .iter()
-        .map(|h| h.market_value.base.map(|value| value.abs()))
-        .sum();
+    let total: Option<Decimal> = holdings.iter().try_fold(Decimal::ZERO, |acc, h| {
+        let value = h.market_value.base?.abs();
+        acc.checked_add(value)
+    });
     for holding in holdings {
-        holding.weight = holding.market_value.base.zip(total).map(|(value, total)| {
-            if total.is_zero() {
-                Decimal::ZERO
-            } else {
-                (value / total).round_dp(DECIMAL_PRECISION)
-            }
-        });
+        holding.weight = holding
+            .market_value
+            .base
+            .zip(total)
+            .and_then(|(value, total)| {
+                if total.is_zero() {
+                    Some(Decimal::ZERO)
+                } else {
+                    value
+                        .checked_div(total)
+                        .map(|w| w.round_dp(DECIMAL_PRECISION))
+                }
+            });
     }
 }
 
@@ -1423,7 +1448,9 @@ impl HoldingsServiceTrait for HoldingsService {
             HashMap::new()
         };
 
-        // Convert positions to holdings
+        // Convert positions to holdings without synthesizing default-unit-price basis:
+        // callers of get_snapshot_by_date edit or re-save the recorded snapshot, so
+        // positions saved with unknown basis must remain None.
         for position in snapshot.positions.values() {
             if position.quantity == Decimal::ZERO {
                 continue;
@@ -1473,7 +1500,11 @@ impl HoldingsServiceTrait for HoldingsService {
                 quantity: position.quantity,
                 open_date: Some(position.inception_date),
                 lots: None,
-                contract_multiplier: position.contract_multiplier,
+                contract_multiplier: if snapshot.source == snapshot::SnapshotSource::Calculated {
+                    position.contract_multiplier
+                } else {
+                    asset.contract_multiplier()
+                },
                 local_currency: position.currency.clone(),
                 base_currency: base_currency.to_string(),
                 translate_observed_basis: false,
@@ -1485,6 +1516,7 @@ impl HoldingsServiceTrait for HoldingsService {
                         snapshot_cost(position, snapshot, base_currency),
                     )
                 }),
+                cost_basis_from_default_unit_price: false,
                 price: None,
                 purchase_price,
                 unrealized_gain: None,
@@ -1537,6 +1569,7 @@ impl HoldingsServiceTrait for HoldingsService {
                     Some(amount),
                     super::holdings_accounting::recorded(Some(amount), currency, base_currency),
                 )),
+                cost_basis_from_default_unit_price: false,
                 price: Some(Decimal::ONE),
                 purchase_price: None,
                 unrealized_gain: None,
@@ -1602,6 +1635,13 @@ mod tests {
         assert_eq!(gain_pct(dec!(10), Decimal::ZERO), None);
         assert_eq!(gain_pct(Decimal::ZERO, Decimal::ZERO), Some(Decimal::ZERO));
         assert_eq!(gain_pct(dec!(10), dec!(100)), Some(dec!(0.1)));
+        assert_eq!(
+            gain_pct(
+                wealthfolio_portfolio_engine::model::MAX_MAGNITUDE,
+                Decimal::new(1, 9),
+            ),
+            None
+        );
     }
 
     impl MockAssetService {
@@ -6478,6 +6518,7 @@ mod tests {
             fx_rate: Some(dec!(0.01)),
             market_value: MonetaryValue::new(dec!(3090), dec!(30.9)),
             cost_basis: Some(MonetaryValue::new(dec!(3000), dec!(30))),
+            cost_basis_from_default_unit_price: false,
             price: Some(dec!(3090)),
             purchase_price: None,
             unrealized_gain: Some(MonetaryValue::new(dec!(90), dec!(0.9))),
@@ -6578,6 +6619,7 @@ mod tests {
             fx_rate: Some(dec!(0.01)),
             market_value: MonetaryValue::new(dec!(1000), dec!(10)),
             cost_basis: Some(MonetaryValue::new(dec!(1000), dec!(10))),
+            cost_basis_from_default_unit_price: false,
             price: Some(dec!(1)),
             purchase_price: None,
             unrealized_gain: Some(MonetaryValue::zero()),
@@ -6861,5 +6903,64 @@ mod tests {
         assert_eq!(cash.len(), 1);
         assert_eq!(cash[0].local_currency, "USD");
         assert_eq!(cash[0].quantity, dec!(2500));
+    }
+
+    #[tokio::test]
+    async fn default_unit_price_observed_option_uses_asset_multiplier_for_live_and_snapshot_holdings(
+    ) {
+        use crate::portfolio::economic_events::BasisStatus;
+
+        let mut pos = test_position("acc-opt", "OPT-CALL");
+        pos.quantity = dec!(2);
+        pos.contract_multiplier = Decimal::ONE; // as stored on manual snapshots
+        pos.cost_basis_status = Some(BasisStatus::Unknown);
+
+        let snapshot = AccountStateSnapshot {
+            account_id: "acc-opt".into(),
+            currency: "USD".into(),
+            base_currency: Some("USD".into()),
+            source: snapshot::SnapshotSource::ManualEntry,
+            positions: HashMap::from([("OPT-CALL".into(), pos)]),
+            ..Default::default()
+        };
+
+        let mut opt_asset = test_asset("OPT-CALL", "OPT-CALL", InstrumentType::Option);
+        opt_asset.quote_mode = QuoteMode::Manual;
+        opt_asset.metadata = Some(serde_json::json!({ "defaultUnitPrice": 5 }));
+
+        let mut service = test_service(snapshot.clone(), vec![opt_asset.clone()], HashMap::new());
+        service.inner.valuation_service = Arc::new(crate::holdings::HoldingsValuationService::new(
+            Arc::new(MockFxService::new(vec![])),
+            Arc::new(crate::test_support::in_memory::InMemoryQuoteService::new(
+                Vec::new(),
+                vec![opt_asset],
+            )),
+        ));
+
+        let from_snap = service
+            .holdings_from_snapshot(&snapshot, "USD")
+            .await
+            .unwrap();
+        assert_eq!(from_snap.len(), 1);
+        assert_eq!(from_snap[0].contract_multiplier, dec!(100));
+        assert!(from_snap[0].cost_basis.is_none());
+        assert!(!from_snap[0].cost_basis_from_default_unit_price);
+
+        let live = service.get_holdings("acc-opt", "USD").await.unwrap();
+        let opt_live = live
+            .iter()
+            .find(|h| h.instrument.as_ref().is_some_and(|i| i.id == "OPT-CALL"))
+            .expect("live option holding");
+        assert_eq!(opt_live.contract_multiplier, dec!(100));
+        assert_eq!(
+            opt_live.cost_basis.as_ref().and_then(|c| c.local),
+            Some(dec!(1000))
+        );
+        assert!(opt_live.cost_basis_from_default_unit_price);
+        assert_eq!(opt_live.market_value.local, Some(dec!(1000)));
+        assert_eq!(
+            opt_live.unrealized_gain.as_ref().and_then(|g| g.local),
+            Some(Decimal::ZERO)
+        );
     }
 }

@@ -273,6 +273,13 @@
     "search_exchanges": "取引所を検索...",
     "contract_multiplier": "契約乗数",
     "contract_multiplier_hint": "1契約が表す原資産の単位数です。空欄にすると標準値の {{default}} を使用します。",
+    "default_unit_price": "デフォルト単価",
+    "default_unit_price_hint": "価格履歴や取得原価がない場合に使用する代替単価（現金同等ファンドの 1 など）。明示的な価格や取得原価が常に優先されます。",
+    "default_unit_price_positive": "デフォルト単価は 0 より大きい値を指定してください",
+    "default_unit_price_max": "デフォルト単価が大きすぎます",
+    "default_price_badge": "デフォルト",
+    "use_par_default": "額面 {{default}} を使用",
+    "clear_default_unit_price": "クリア",
     "maturity_date": "償還日",
     "coupon_rate": "クーポン利率 (%)",
     "coupon_frequency": "クーポン頻度",
@@ -315,7 +322,12 @@
       "bond": "債券",
       "option": "オプション",
       "metal": "金属(コモディティ)"
-    }
+    },
+    "default_unit_price_currency_confirm_notice": "通貨が {{from}} から {{to}} に変更されました。保存前にこのデフォルト単価を確認または更新してください。",
+    "default_unit_price_currency_confirm_error": "デフォルト単価は {{from}} で入力されています。保存前に {{to}} 用に確認、更新、またはクリアしてください。",
+    "confirm_default_unit_price_currency": "{{currency}} のまま維持",
+    "default_unit_price_currency_review_hint": "{{to}} 向けにデフォルト単価の確認が必要です。",
+    "review_default_unit_price": "確認"
   },
   "assetForm": {
     "symbol": "銘柄コード",

@@ -1409,8 +1409,12 @@ async fn import_single_snapshot(
             None => Decimal::ZERO,
         };
 
+        let cost_basis_status = Some(ManualHoldingInput::interactive_basis_status(
+            pos_input.avg_cost.as_deref(),
+        ));
+
         positions.push(ManualHoldingInput {
-            cost_basis_status: None,
+            cost_basis_status,
             asset_id: pos_input.asset_id.clone(),
             symbol: pos_input.symbol.clone(),
             exchange_mic: pos_input.exchange_mic.clone(),

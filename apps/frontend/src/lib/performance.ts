@@ -60,3 +60,11 @@ export function shouldDisplayAnnualizedPerformanceReturn(
 
   return (end - start) / MS_PER_DAY >= ANNUALIZED_DISPLAY_MIN_DAYS;
 }
+
+const DEFAULT_UNIT_PRICE_WARNING_PATTERN = /default unit price/i;
+
+export function hasDefaultUnitPriceWarning(result: PerformanceResult | null | undefined): boolean {
+  if (!result) return false;
+  const messages = [...(result.dataQuality?.warnings ?? []), ...(result.summary?.reasons ?? [])];
+  return messages.some((message) => DEFAULT_UNIT_PRICE_WARNING_PATTERN.test(message));
+}

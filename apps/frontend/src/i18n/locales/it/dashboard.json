@@ -117,5 +117,7 @@
     "unavailable": "Il portafoglio selezionato non è più disponibile. Sono visualizzati tutti i conti.",
     "load_error": "Impossibile caricare il portafoglio selezionato.",
     "empty": "Nessun conto da visualizzare in questo portafoglio."
-  }
+  },
+  "default_price_estimate_badge": "Usa prezzo predefinito",
+  "default_price_estimate_notice": "Include valutazioni o costi di carico basati sul prezzo unitario predefinito di un asset in assenza di quotazioni storiche o costi registrati; i rendimenti possono riflettere prezzi stimati."
 }
