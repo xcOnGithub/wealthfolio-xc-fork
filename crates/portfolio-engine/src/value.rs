@@ -1976,22 +1976,7 @@ fn internal_adjustments<'a>(
         // dust is none, as the receiver books it: the sender's units are the
         // sum of the slices it relieved, which can fall short of what it sent
         // by a rounding.
-        let incoming_netted = match (incoming, outgoing) {
-            (Some((_, inflow)), Some((_, outflow)))
-                if pair.security && inflow.units - outflow.units >= QUANTITY_THRESHOLD =>
-            {
-                if matches!(
-                    inflow.source,
-                    FlowSource::QuoteDerivedMarketValue | FlowSource::DefaultUnitPriceFallback
-                ) {
-                    arith::div(outflow.units, inflow.units)
-                        .and_then(|share| arith::mul(inflow.amount, share))
-                } else {
-                    Some(outflow.amount.min(inflow.amount))
-                }
-            }
-            _ => incoming.map(|(_, inflow)| inflow.amount),
-        };
+        let incoming_netted = paired_incoming_netted(pair, incoming, outgoing);
         for (event, flow, amount) in [
             incoming
                 .zip(incoming_netted)
@@ -2027,6 +2012,111 @@ fn internal_adjustments<'a>(
             )
         })
         .collect()
+}
+
+/// The portion of a paired transfer's incoming leg netted as scope-internal
+/// (matching [`internal_adjustments`]). When the sender held fewer units than
+/// the pair transferred, only the sender's share is netted and the remaining
+/// incoming units survive as an external inflow.
+fn paired_incoming_netted(
+    pair: &PairEffect,
+    incoming: Option<(&EventEffect, PricedFlow)>,
+    outgoing: Option<(&EventEffect, PricedFlow)>,
+) -> Option<Decimal> {
+    match (incoming, outgoing) {
+        (Some((_, inflow)), Some((_, outflow)))
+            if pair.security && inflow.units - outflow.units >= QUANTITY_THRESHOLD =>
+        {
+            if matches!(
+                inflow.source,
+                FlowSource::QuoteDerivedMarketValue | FlowSource::DefaultUnitPriceFallback
+            ) {
+                arith::div(outflow.units, inflow.units)
+                    .and_then(|share| arith::mul(inflow.amount, share))
+            } else {
+                Some(outflow.amount.min(inflow.amount))
+            }
+        }
+        _ => incoming.map(|(_, inflow)| inflow.amount),
+    }
+}
+
+/// Whether any non-holdings flow priced with an asset's `defaultUnitPrice`
+/// fallback survives scope netting inside `(start, end]` (`history[1..]`),
+/// including days where `FlowSource::combine` merged it into `Mixed` and
+/// paired transfers where only part of the incoming leg was netted.
+pub(crate) fn has_surviving_default_unit_price_flow(
+    effects: &Effects,
+    scope: &[AccountId],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> bool {
+    let holdings = |id: &AccountId| {
+        effects
+            .account(id)
+            .is_some_and(|account| account.tracking == TrackingMode::Holdings)
+    };
+    let by_source: BTreeMap<&str, &EventEffect> = effects
+        .events
+        .iter()
+        .map(|event| (event.source.as_str(), event))
+        .collect();
+    let mut netted_by_source: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for pair in effects.pairs.iter().filter(|pair| {
+        pair.in_account != pair.out_account
+            && scope.contains(&pair.in_account)
+            && scope.contains(&pair.out_account)
+            && !holdings(&pair.in_account)
+            && !holdings(&pair.out_account)
+    }) {
+        let leg = |source: &ActivityId| {
+            by_source
+                .get(source.as_str())
+                .and_then(|event| event.flow.map(|flow| (*event, flow)))
+        };
+        let (incoming, outgoing) = (leg(&pair.transfer_in), leg(&pair.transfer_out));
+        if let Some(((event, _), amount)) =
+            incoming.zip(paired_incoming_netted(pair, incoming, outgoing))
+        {
+            *netted_by_source
+                .entry(event.source.as_str())
+                .or_insert(Decimal::ZERO) += amount;
+        }
+        if let Some((event, flow)) = outgoing {
+            *netted_by_source
+                .entry(event.source.as_str())
+                .or_insert(Decimal::ZERO) += flow.amount;
+        }
+    }
+
+    effects.events.iter().any(|event| {
+        if event.date <= start || event.date > end || !scope.contains(&event.account) {
+            return false;
+        }
+        if holdings(&event.account) {
+            return false;
+        }
+        // Same-account internal pairs never enter an account's stored flows.
+        if let Boundary::Internal { counterparty } = &event.boundary {
+            if counterparty == &event.account {
+                return false;
+            }
+        }
+        let Some(flow) = event.flow else {
+            return false;
+        };
+        if flow.source != FlowSource::DefaultUnitPriceFallback || flow.amount.is_zero() {
+            return false;
+        }
+        let flow_amount = flow.amount.round_dp(STORED_PRECISION);
+        let netted_amount = netted_by_source
+            .get(event.source.as_str())
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            .round_dp(STORED_PRECISION);
+        let surviving = flow_amount - flow_amount.min(netted_amount);
+        !surviving.is_zero()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2786,6 +2876,284 @@ mod tests {
                 .data_quality
                 .warnings
                 .contains(&crate::model::QualityNote::DefaultUnitPriceFallback));
+        }
+    }
+
+    #[test]
+    fn value_to_measure_flags_default_unit_price_on_external_portion_of_paired_transfer() {
+        let open_day = d(2026, 11, 10);
+        let transfer_day = d(2026, 11, 11);
+        let ts = |day: NaiveDate, hour: u32| day.and_hms_opt(hour, 0, 0).unwrap().and_utc();
+
+        // Case 1: sender only held 40 units (bought on transfer_day for $40 cash so day 1
+        // has no default-priced closing position), transfers 100 units to receiver (paired),
+        // receiver sells all 100 units same day for $120 cash and deposits $50 cash (Mixed).
+        // Scope netting removes only the 40-unit ($40) sender share; the remaining $60
+        // external inflow is priced at the $1 default unit price and produces a $20 gain.
+        //
+        // Case 2: sender held all 100 units (bought on transfer_day for $100 cash), so the
+        // entire 100-unit paired transfer nets to $0 inside [sender, receiver] and the $20
+        // gain comes purely from cash buy ($100) and cash sell ($120) with no default price.
+        for (sender_bought_qty, expected_warning) in [(dec!(40), true), (dec!(100), false)] {
+            let facts = RawFacts {
+                policy: Policy::new(
+                    Currency::parse("USD").unwrap(),
+                    chrono_tz::UTC,
+                    transfer_day,
+                ),
+                accounts: vec![
+                    RawAccount {
+                        id: "sender".into(),
+                        currency: "USD".into(),
+                        tracking_mode: "TRANSACTIONS".into(),
+                        account_type: "SECURITIES".into(),
+                        cost_basis_method: None,
+                        is_archived: false,
+                    },
+                    RawAccount {
+                        id: "receiver".into(),
+                        currency: "USD".into(),
+                        tracking_mode: "TRANSACTIONS".into(),
+                        account_type: "SECURITIES".into(),
+                        cost_basis_method: None,
+                        is_archived: false,
+                    },
+                ],
+                assets: vec![RawAsset {
+                    id: "mmf".into(),
+                    quote_currency: "USD".into(),
+                    kind: "INVESTMENT".into(),
+                    instrument_type: None,
+                    contract_multiplier: None,
+                    alternative: false,
+                    default_unit_price: Some(dec!(1)),
+                }],
+                activities: vec![
+                    RawActivity {
+                        id: "sender-open".into(),
+                        account_id: "sender".into(),
+                        asset_id: None,
+                        activity_type: "DEPOSIT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(open_day, 10),
+                        created_at: ts(open_day, 10),
+                        quantity: None,
+                        unit_price: None,
+                        amount: Some(dec!(500)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(open_day, 10),
+                    },
+                    RawActivity {
+                        id: "receiver-open".into(),
+                        account_id: "receiver".into(),
+                        asset_id: None,
+                        activity_type: "DEPOSIT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(open_day, 10),
+                        created_at: ts(open_day, 10),
+                        quantity: None,
+                        unit_price: None,
+                        amount: Some(dec!(500)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(open_day, 10),
+                    },
+                    RawActivity {
+                        id: "sender-buy".into(),
+                        account_id: "sender".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "BUY".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 9),
+                        created_at: ts(transfer_day, 9),
+                        quantity: Some(sender_bought_qty),
+                        unit_price: Some(dec!(1)),
+                        amount: Some(sender_bought_qty),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 9),
+                    },
+                    RawActivity {
+                        id: "txf-out".into(),
+                        account_id: "sender".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "TRANSFER_OUT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 10),
+                        created_at: ts(transfer_day, 10),
+                        quantity: Some(dec!(100)),
+                        unit_price: None,
+                        amount: None,
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: Some("pair-1".into()),
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 10),
+                    },
+                    RawActivity {
+                        id: "txf-in".into(),
+                        account_id: "receiver".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "TRANSFER_IN".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 11),
+                        created_at: ts(transfer_day, 11),
+                        quantity: Some(dec!(100)),
+                        unit_price: None,
+                        amount: None,
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: Some("pair-1".into()),
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 11),
+                    },
+                    RawActivity {
+                        id: "receiver-sell".into(),
+                        account_id: "receiver".into(),
+                        asset_id: Some("mmf".into()),
+                        activity_type: "SELL".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 14),
+                        created_at: ts(transfer_day, 14),
+                        quantity: Some(dec!(100)),
+                        unit_price: Some(dec!(1.20)),
+                        amount: Some(dec!(120)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 14),
+                    },
+                    RawActivity {
+                        id: "receiver-cash-dep".into(),
+                        account_id: "receiver".into(),
+                        asset_id: None,
+                        activity_type: "DEPOSIT".into(),
+                        activity_type_override: None,
+                        subtype: None,
+                        status: "POSTED".into(),
+                        timestamp: ts(transfer_day, 15),
+                        created_at: ts(transfer_day, 15),
+                        quantity: None,
+                        unit_price: None,
+                        amount: Some(dec!(50)),
+                        fee: None,
+                        tax: None,
+                        currency: "USD".into(),
+                        fx_rate: None,
+                        source_group_id: None,
+                        external_transfer: None,
+                        source_system: None,
+                        is_user_modified: false,
+                        updated_at: ts(transfer_day, 15),
+                    },
+                ],
+                quotes: vec![],
+                fx_rates: vec![],
+                observed_snapshots: vec![],
+            };
+
+            let engine = crate::Engine::new(facts).unwrap();
+            let range = DateRange {
+                start: open_day,
+                end: transfer_day,
+            };
+            let resolved = engine.resolved();
+            let bundle =
+                project(resolved.ledger, resolved.facts, &resolved.fx(), None, range).unwrap();
+            let series = value(&ValueInputs {
+                resolved,
+                bundle: &bundle,
+                lots: None,
+            });
+            // Neither account holds an open position at any day's close.
+            for acct in series.values() {
+                assert!(acct.days.iter().all(|day| !day.uses_default_unit_price));
+            }
+            assert_eq!(
+                series[&AccountId::new("receiver")].days[1].flow.source,
+                FlowSource::Mixed
+            );
+
+            let rejected = BTreeSet::new();
+            let inputs = engine.measure_inputs(
+                &series,
+                &[],
+                &bundle.disposals,
+                &rejected,
+                crate::MeasureProfile::Dashboard,
+            );
+            let scope = [AccountId::new("sender"), AccountId::new("receiver")];
+            let scoped = crate::measure_scope(
+                &inputs,
+                "all",
+                &scope,
+                crate::Window {
+                    start: Some(open_day),
+                    end: Some(transfer_day),
+                },
+                crate::MeasureProfile::Dashboard,
+                false,
+            )
+            .unwrap();
+            assert_eq!(scoped.summary.amount, Some(dec!(20)));
+            assert_eq!(
+                scoped
+                    .data_quality
+                    .warnings
+                    .contains(&crate::model::QualityNote::DefaultUnitPriceFallback),
+                expected_warning
+            );
+            assert_eq!(
+                scoped
+                    .summary
+                    .reasons
+                    .contains(&crate::model::QualityNote::DefaultUnitPriceFallback),
+                expected_warning
+            );
         }
     }
 }

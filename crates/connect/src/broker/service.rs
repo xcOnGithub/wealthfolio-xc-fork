@@ -33,6 +33,7 @@ use wealthfolio_core::assets::{
 use wealthfolio_core::errors::Result;
 use wealthfolio_core::events::{DomainEvent, DomainEventSink, NoOpDomainEventSink};
 use wealthfolio_core::fx::currency::{normalize_amount, normalize_currency_code};
+use wealthfolio_core::portfolio::economic_events::BasisStatus;
 use wealthfolio_core::portfolio::snapshot::{
     AccountStateSnapshot, Position, SnapshotRepositoryTrait, SnapshotServiceTrait, SnapshotSource,
 };
@@ -1339,7 +1340,7 @@ impl BrokerSyncServiceTrait for BrokerSyncService {
                 .get(&asset_id)
                 .copied()
                 .unwrap_or(position.quantity);
-            let avg_cost = Self::resolve_position_average_cost(
+            let (avg_cost, cost_basis_status) = Self::resolve_position_cost_basis(
                 position.average_cost,
                 latest
                     .as_ref()
@@ -1354,7 +1355,7 @@ impl BrokerSyncServiceTrait for BrokerSyncService {
             total_cost_basis += position_cost_basis;
 
             let new_position = Position {
-                cost_basis_status: None,
+                cost_basis_status,
                 id: format!("{}_{}", account_id, asset_id),
                 account_id: account_id.clone(),
                 asset_id: asset_id.clone(),
@@ -1499,6 +1500,52 @@ impl BrokerSyncService {
         totals
     }
 
+    fn resolve_position_cost_basis(
+        broker_average_cost: Option<Decimal>,
+        latest_position: Option<&Position>,
+        quantity: Decimal,
+        currency: &str,
+        contract_multiplier: Decimal,
+        rescale_with_multiplier: bool,
+    ) -> (Decimal, Option<BasisStatus>) {
+        if let Some(avg_cost) = broker_average_cost {
+            return (
+                avg_cost.round_dp(HOLDINGS_DECIMAL_PRECISION),
+                Some(BasisStatus::Complete),
+            );
+        }
+
+        if let Some(previous) = latest_position {
+            let same_quantity = previous.quantity.round_dp(HOLDINGS_DECIMAL_PRECISION)
+                == quantity.round_dp(HOLDINGS_DECIMAL_PRECISION);
+            if same_quantity && previous.currency == currency {
+                let previous_average_cost = previous.average_cost;
+                let resolved_cost = if rescale_with_multiplier {
+                    let previous_multiplier = if previous.contract_multiplier > Decimal::ZERO {
+                        previous.contract_multiplier
+                    } else {
+                        Decimal::ONE
+                    };
+                    (previous_average_cost * contract_multiplier / previous_multiplier)
+                        .round_dp(HOLDINGS_DECIMAL_PRECISION)
+                } else {
+                    previous_average_cost.round_dp(HOLDINGS_DECIMAL_PRECISION)
+                };
+                // Preserve explicit prior basis status (including explicit $0 Complete
+                // or omitted Unknown). Upgrade unambiguous non-zero legacy rows (`None`)
+                // to Complete, and keep ambiguous zero legacy rows (`None`) conservative.
+                let resolved_status = previous.cost_basis_status.or_else(|| {
+                    (!previous.average_cost.is_zero() || !previous.total_cost_basis.is_zero())
+                        .then_some(BasisStatus::Complete)
+                });
+                return (resolved_cost, resolved_status);
+            }
+        }
+
+        (Decimal::ZERO, Some(BasisStatus::Unknown))
+    }
+
+    #[cfg(test)]
     fn resolve_position_average_cost(
         broker_average_cost: Option<Decimal>,
         latest_position: Option<&Position>,
@@ -1507,29 +1554,39 @@ impl BrokerSyncService {
         contract_multiplier: Decimal,
         rescale_with_multiplier: bool,
     ) -> Decimal {
-        if let Some(avg_cost) = broker_average_cost {
-            return avg_cost.round_dp(HOLDINGS_DECIMAL_PRECISION);
-        }
+        Self::resolve_position_cost_basis(
+            broker_average_cost,
+            latest_position,
+            quantity,
+            currency,
+            contract_multiplier,
+            rescale_with_multiplier,
+        )
+        .0
+    }
 
-        if let Some(previous) = latest_position {
-            let same_quantity = previous.quantity.round_dp(HOLDINGS_DECIMAL_PRECISION)
-                == quantity.round_dp(HOLDINGS_DECIMAL_PRECISION);
-            if same_quantity && previous.currency == currency {
-                let previous_average_cost = previous.average_cost;
-                if rescale_with_multiplier {
-                    let previous_multiplier = if previous.contract_multiplier > Decimal::ZERO {
-                        previous.contract_multiplier
-                    } else {
-                        Decimal::ONE
-                    };
-                    return (previous_average_cost * contract_multiplier / previous_multiplier)
-                        .round_dp(HOLDINGS_DECIMAL_PRECISION);
-                }
-                return previous_average_cost.round_dp(HOLDINGS_DECIMAL_PRECISION);
-            }
+    /// Combine two broker-lot basis statuses symmetrically when merging split lots
+    /// of the same instrument. Ambiguous legacy zero lots (`None` with zero basis)
+    /// stay conservative rather than becoming `Unknown`.
+    fn merge_basis_status(
+        left_status: Option<BasisStatus>,
+        left_basis: Decimal,
+        right_status: Option<BasisStatus>,
+        right_basis: Decimal,
+    ) -> Option<BasisStatus> {
+        let normalize = |status: Option<BasisStatus>, basis: Decimal| {
+            status.or_else(|| (!basis.is_zero()).then_some(BasisStatus::Complete))
+        };
+        match (
+            normalize(left_status, left_basis),
+            normalize(right_status, right_basis),
+        ) {
+            (Some(left), Some(right)) => Some(left.combine(right)),
+            (None, None) => None,
+            (Some(BasisStatus::PartialUnknown), None)
+            | (None, Some(BasisStatus::PartialUnknown)) => Some(BasisStatus::PartialUnknown),
+            (Some(_), None) | (None, Some(_)) => None,
         }
-
-        Decimal::ZERO
     }
 
     /// Merge an additional broker-reported lot into an existing position for the same asset.
@@ -1551,6 +1608,12 @@ impl BrokerSyncService {
                 existing.asset_id
             );
         }
+        let merged_status = Self::merge_basis_status(
+            existing.cost_basis_status,
+            existing.total_cost_basis,
+            incoming.cost_basis_status,
+            incoming.total_cost_basis,
+        );
         let combined_quantity =
             (existing.quantity + incoming.quantity).round_dp(HOLDINGS_DECIMAL_PRECISION);
         let combined_cost_basis = (existing.total_cost_basis + incoming.total_cost_basis)
@@ -1563,6 +1626,7 @@ impl BrokerSyncService {
         };
         existing.quantity = combined_quantity;
         existing.total_cost_basis = combined_cost_basis;
+        existing.cost_basis_status = merged_status;
         existing.last_updated = incoming.last_updated;
     }
 
@@ -1778,6 +1842,7 @@ mod tests {
 
     use chrono::{NaiveDate, Utc};
     use rust_decimal::Decimal;
+    use wealthfolio_core::portfolio::economic_events::BasisStatus;
     use wealthfolio_core::portfolio::snapshot::{AccountStateSnapshot, Position, SnapshotSource};
 
     use super::{
@@ -2635,5 +2700,132 @@ mod tests {
         assert_eq!(combined, decimal("300"));
         // The pre-fix per-row path compared 32.005 against 50.428 and lost the known basis.
         assert_eq!(single_row, Decimal::ZERO);
+    }
+
+    #[test]
+    fn resolve_position_cost_basis_distinguishes_explicit_zero_from_omitted_cost() {
+        // Explicit $0 reported by SnapTrade is Complete (must not be treated as Unknown).
+        let explicit_zero = BrokerSyncService::resolve_position_cost_basis(
+            Some(Decimal::ZERO),
+            None,
+            decimal("100"),
+            "USD",
+            Decimal::ONE,
+            true,
+        );
+        assert_eq!(explicit_zero, (Decimal::ZERO, Some(BasisStatus::Complete)));
+
+        // Omitted cost on a new holding is explicitly stamped Unknown.
+        let omitted_new = BrokerSyncService::resolve_position_cost_basis(
+            None,
+            None,
+            decimal("100"),
+            "USD",
+            Decimal::ONE,
+            true,
+        );
+        assert_eq!(omitted_new, (Decimal::ZERO, Some(BasisStatus::Unknown)));
+
+        // Unchanged prior explicit $0 Complete is preserved when broker later omits cost.
+        let mut prior_explicit_zero = position("acc-1", "sweep", "100", "0", "0", "USD");
+        prior_explicit_zero.cost_basis_status = Some(BasisStatus::Complete);
+        let reused_explicit_zero = BrokerSyncService::resolve_position_cost_basis(
+            None,
+            Some(&prior_explicit_zero),
+            decimal("100"),
+            "USD",
+            Decimal::ONE,
+            true,
+        );
+        assert_eq!(
+            reused_explicit_zero,
+            (Decimal::ZERO, Some(BasisStatus::Complete))
+        );
+
+        // Unchanged prior Unknown stays Unknown when broker continues omitting cost.
+        let mut prior_unknown = position("acc-1", "sweep", "100", "0", "0", "USD");
+        prior_unknown.cost_basis_status = Some(BasisStatus::Unknown);
+        let reused_unknown = BrokerSyncService::resolve_position_cost_basis(
+            None,
+            Some(&prior_unknown),
+            decimal("100"),
+            "USD",
+            Decimal::ONE,
+            true,
+        );
+        assert_eq!(reused_unknown, (Decimal::ZERO, Some(BasisStatus::Unknown)));
+
+        // Ambiguous legacy zero row (cost_basis_status: None, zero basis) stays None
+        // conservatively rather than being reclassified as Unknown.
+        let prior_legacy_zero = position("acc-1", "sweep", "100", "0", "0", "USD");
+        let reused_legacy_zero = BrokerSyncService::resolve_position_cost_basis(
+            None,
+            Some(&prior_legacy_zero),
+            decimal("100"),
+            "USD",
+            Decimal::ONE,
+            true,
+        );
+        assert_eq!(reused_legacy_zero, (Decimal::ZERO, None));
+
+        // Unambiguous non-zero legacy row (cost_basis_status: None) upgrades to Complete.
+        let prior_legacy_nonzero = position("acc-1", "aapl", "10", "100", "1000", "USD");
+        let reused_legacy_nonzero = BrokerSyncService::resolve_position_cost_basis(
+            None,
+            Some(&prior_legacy_nonzero),
+            decimal("10"),
+            "USD",
+            Decimal::ONE,
+            true,
+        );
+        assert_eq!(
+            reused_legacy_nonzero,
+            (decimal("100"), Some(BasisStatus::Complete))
+        );
+    }
+
+    #[test]
+    fn merge_broker_position_combines_cost_basis_status_symmetrically() {
+        let lot = |qty: &str, avg: &str, basis: &str, status: Option<BasisStatus>| {
+            let mut p = position("acc-1", "sweep", qty, avg, basis, "USD");
+            p.cost_basis_status = status;
+            p
+        };
+
+        // Two explicit-$0 lots remain Complete.
+        let mut zero_a = lot("60", "0", "0", Some(BasisStatus::Complete));
+        BrokerSyncService::merge_broker_position(
+            &mut zero_a,
+            lot("40", "0", "0", Some(BasisStatus::Complete)),
+        );
+        assert_eq!(zero_a.cost_basis_status, Some(BasisStatus::Complete));
+
+        // Two omitted-cost lots remain Unknown.
+        let mut unk_a = lot("60", "0", "0", Some(BasisStatus::Unknown));
+        BrokerSyncService::merge_broker_position(
+            &mut unk_a,
+            lot("40", "0", "0", Some(BasisStatus::Unknown)),
+        );
+        assert_eq!(unk_a.cost_basis_status, Some(BasisStatus::Unknown));
+
+        // Mixed Complete + Unknown becomes PartialUnknown regardless of lot order.
+        let mut known_then_unk = lot("60", "0", "0", Some(BasisStatus::Complete));
+        BrokerSyncService::merge_broker_position(
+            &mut known_then_unk,
+            lot("40", "0", "0", Some(BasisStatus::Unknown)),
+        );
+        let mut unk_then_known = lot("40", "0", "0", Some(BasisStatus::Unknown));
+        BrokerSyncService::merge_broker_position(
+            &mut unk_then_known,
+            lot("60", "0", "0", Some(BasisStatus::Complete)),
+        );
+        assert_eq!(
+            known_then_unk.cost_basis_status,
+            Some(BasisStatus::PartialUnknown)
+        );
+        assert_eq!(
+            unk_then_known.cost_basis_status,
+            Some(BasisStatus::PartialUnknown)
+        );
     }
 }

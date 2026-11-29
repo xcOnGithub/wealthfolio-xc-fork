@@ -4993,21 +4993,26 @@ mod tests {
         )
         .unwrap();
 
+        let unknown_broker_position = |asset_id: &str| {
+            let mut pos = position_with_basis_status("acc_hold", asset_id, false);
+            pos.cost_basis_status = Some(BasisStatus::Unknown);
+            pos
+        };
         let mut main_snap = snapshot_with_positions(
             "acc_hold",
             date,
             HashMap::from([
                 (
                     "plaid-deposit".to_string(),
-                    position_with_basis_status("acc_hold", "plaid-deposit", false),
+                    unknown_broker_position("plaid-deposit"),
                 ),
                 (
                     "plaid-cad-sweep".to_string(),
-                    position_with_basis_status("acc_hold", "plaid-cad-sweep", false),
+                    unknown_broker_position("plaid-cad-sweep"),
                 ),
                 (
                     "plain-stock".to_string(),
-                    position_with_basis_status("acc_hold", "plain-stock", false),
+                    unknown_broker_position("plain-stock"),
                 ),
             ]),
         );
@@ -5052,6 +5057,31 @@ mod tests {
         assert!(!value_assets.contains(&"plaid-cad-sweep"));
         assert!(value_assets.contains(&"plain-stock"));
 
+        // Ambiguous legacy BrokerImported position (cost_basis_status: None, zero basis)
+        // is not silently inferred from defaultUnitPrice, so basis health still reports it.
+        let mut legacy_snap = snapshot_with_positions(
+            "acc_hold",
+            date,
+            HashMap::from([(
+                "plaid-deposit".to_string(),
+                position_with_basis_status("acc_hold", "plaid-deposit", false),
+            )]),
+        );
+        legacy_snap.source = crate::portfolio::snapshot::SnapshotSource::BrokerImported;
+        let legacy_issues = valuation_basis_issues_from_snapshots(
+            &HashMap::from([("acc_hold".to_string(), vec![legacy_snap])]),
+            &account_names,
+            &account_tracking,
+            &asset_service,
+            None,
+            &[],
+            date,
+        )
+        .await;
+        assert!(legacy_issues
+            .iter()
+            .any(|i| i.asset_id.as_deref() == Some("plaid-deposit")));
+
         // Combined snapshot MAX_MAGNITUDE overflow: two positions each at 6e19 pass
         // individually, but apply_default_unit_price_basis_to_snapshot accepts only the
         // first ("big-a") and leaves "big-b" Unknown. Data Health must keep flagging "big-b".
@@ -5073,9 +5103,9 @@ mod tests {
             crate::assets::AssetService::new(big_repo as Arc<dyn AssetRepositoryTrait>, big_quotes)
                 .unwrap();
 
-        let mut pos_a = position_with_basis_status("acc_hold", "big-a", false);
+        let mut pos_a = unknown_broker_position("big-a");
         pos_a.quantity = Decimal::ONE;
-        let mut pos_b = position_with_basis_status("acc_hold", "big-b", false);
+        let mut pos_b = unknown_broker_position("big-b");
         pos_b.quantity = Decimal::ONE;
         let mut big_snap = snapshot_with_positions(
             "acc_hold",
@@ -5104,7 +5134,7 @@ mod tests {
 
         // Value gap check: qty 2 * 6e19 = 1.2e20 > MAX_MAGNITUDE is unrepresentable in the
         // engine and must remain flagged as missing valuation source.
-        let mut overflow_pos = position_with_basis_status("acc_hold", "big-b", false);
+        let mut overflow_pos = unknown_broker_position("big-b");
         overflow_pos.quantity = dec!(2);
         let mut overflow_snap = snapshot_with_positions(
             "acc_hold",
@@ -5219,8 +5249,10 @@ mod tests {
         // both positions are Unknown, so fallback-max (1e20) would appear to fit on its own.
         let mut raw_fallback = position_with_basis_status("acc_hold", "fallback-max", false);
         raw_fallback.quantity = Decimal::ONE;
+        raw_fallback.cost_basis_status = Some(BasisStatus::Unknown);
         let mut raw_sibling = position_with_basis_status("acc_hold", "sibling-stmt", false);
         raw_sibling.quantity = Decimal::ONE;
+        raw_sibling.cost_basis_status = Some(BasisStatus::Unknown);
         let mut raw_snap = snapshot_with_positions(
             "acc_hold",
             date,

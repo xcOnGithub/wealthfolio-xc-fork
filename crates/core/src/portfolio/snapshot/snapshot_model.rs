@@ -399,18 +399,15 @@ pub fn apply_default_unit_price_basis_to_snapshot_with_splits(
         let Some(pos) = snapshot.positions.get_mut(&key) else {
             continue;
         };
-        // Legacy ManualEntry and CsvImport rows stored both explicit zero and
-        // blank cost basis with `cost_basis_status: None` and zero total basis.
-        // Require explicit `Some(BasisStatus::Unknown)` on those sources so
-        // pre-existing explicit `$0` holdings are not overwritten.
-        let basis_eligible_for_default = match snapshot.source {
-            SnapshotSource::ManualEntry | SnapshotSource::CsvImport => {
-                pos.cost_basis_status == Some(BasisStatus::Unknown)
-            }
-            SnapshotSource::BrokerImported => pos.basis_status() == BasisStatus::Unknown,
-            SnapshotSource::Calculated => false,
-        };
-        if pos.is_alternative || pos.quantity <= Decimal::ZERO || !basis_eligible_for_default {
+        // Legacy ManualEntry, CsvImport, and BrokerImported (SnapTrade) rows
+        // stored both explicit zero and omitted cost basis with
+        // `cost_basis_status: None` and zero total basis. Require explicit
+        // `Some(BasisStatus::Unknown)` so ambiguous historical `$0` rows are
+        // never overwritten with an inferred default unit price.
+        if pos.is_alternative
+            || pos.quantity <= Decimal::ZERO
+            || pos.cost_basis_status != Some(BasisStatus::Unknown)
+        {
             continue;
         }
         let Some(asset) = assets_by_id.get(&pos.asset_id) else {

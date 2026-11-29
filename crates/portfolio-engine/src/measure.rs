@@ -16,7 +16,7 @@ use rust_decimal_macros::dec;
 use crate::arith;
 use crate::error::EngineError;
 use crate::model::*;
-use crate::value::{aggregate_scope, has_started, Window};
+use crate::value::{aggregate_scope, has_started, has_surviving_default_unit_price_flow, Window};
 
 const DAYS_PER_YEAR: Decimal = dec!(365.25);
 const MIN_ANNUALIZATION_DAYS: i64 = 30;
@@ -428,8 +428,9 @@ pub fn measure_scope(
 }
 
 /// Whether any non-holdings external flow inside the measured return window
-/// (`history[1..]`) was priced with an asset's `defaultUnitPrice` fallback,
-/// including days where `FlowSource::combine` merged it into `Mixed`.
+/// (`history[1..]`) was priced with an asset's `defaultUnitPrice` fallback and
+/// survived scope netting, including days where `FlowSource::combine` merged it
+/// into `Mixed` and paired transfers whose sender held fewer units than sent.
 fn has_default_unit_price_external_flow(
     effects: &Effects,
     scope: &[AccountId],
@@ -438,31 +439,7 @@ fn has_default_unit_price_external_flow(
     let (Some(first), Some(last)) = (history.first(), history.last()) else {
         return false;
     };
-    let start = first.date;
-    let end = last.date;
-    effects.events.iter().any(|event| {
-        if event.date <= start || event.date > end || !scope.contains(&event.account) {
-            return false;
-        }
-        if effects
-            .account(&event.account)
-            .is_some_and(|account| account.tracking == TrackingMode::Holdings)
-        {
-            return false;
-        }
-        let Some(flow) = event.flow else {
-            return false;
-        };
-        if flow.source != FlowSource::DefaultUnitPriceFallback || flow.amount.is_zero() {
-            return false;
-        }
-        if let Boundary::Internal { counterparty } = &event.boundary {
-            if scope.contains(counterparty) {
-                return false;
-            }
-        }
-        true
-    })
+    has_surviving_default_unit_price_flow(effects, scope, first.date, last.date)
 }
 
 // ------------------------------------------------------------ core math

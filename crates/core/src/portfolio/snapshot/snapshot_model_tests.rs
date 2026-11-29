@@ -806,7 +806,8 @@ mod tests {
     }
 
     #[test]
-    fn default_unit_price_basis_preserves_legacy_manual_and_csv_rows_with_none_status() {
+    fn default_unit_price_basis_preserves_legacy_rows_with_none_status_across_all_observed_sources()
+    {
         use crate::assets::{Asset, AssetKind, QuoteMode};
         use crate::portfolio::economic_events::BasisStatus;
         use crate::portfolio::snapshot::{
@@ -831,10 +832,14 @@ mod tests {
             },
         )]);
 
-        // Legacy CsvImport and ManualEntry rows stored both explicit $0 and blank
-        // basis with `cost_basis_status: None` and zero total basis. They must not
-        // be overwritten with $100 inferred basis.
-        for source in [SnapshotSource::CsvImport, SnapshotSource::ManualEntry] {
+        // Legacy CsvImport, ManualEntry, and BrokerImported (SnapTrade) rows stored
+        // both explicit $0 and omitted basis with `cost_basis_status: None` and zero
+        // total basis. None of them may be overwritten with $100 inferred basis.
+        for source in [
+            SnapshotSource::CsvImport,
+            SnapshotSource::ManualEntry,
+            SnapshotSource::BrokerImported,
+        ] {
             let mut legacy_zero = Position::new("a".into(), "sweep".into(), "USD".into(), now);
             legacy_zero.quantity = dec!(100);
             legacy_zero.cost_basis_status = None;
@@ -853,8 +858,30 @@ mod tests {
             assert_eq!(legacy_snap.positions["sweep"].total_cost_basis, dec!(0));
             assert_eq!(legacy_snap.positions["sweep"].cost_basis_status, None);
 
-            // New CsvImport and ManualEntry rows explicitly stamp Some(BasisStatus::Unknown)
-            // for blank cost basis and must still receive default-unit-price inference.
+            // Explicit $0 cost basis (Complete) is also preserved untouched.
+            let mut explicit_zero = Position::new("a".into(), "sweep".into(), "USD".into(), now);
+            explicit_zero.quantity = dec!(100);
+            explicit_zero.cost_basis_status = Some(BasisStatus::Complete);
+            let mut zero_snap = AccountStateSnapshot {
+                currency: "USD".into(),
+                base_currency: Some("USD".into()),
+                source,
+                positions: HashMap::from([("sweep".into(), explicit_zero)]),
+                ..Default::default()
+            };
+            assert!(!apply_default_unit_price_basis_to_snapshot(
+                &mut zero_snap,
+                &assets
+            ));
+            assert_eq!(zero_snap.positions["sweep"].average_cost, dec!(0));
+            assert_eq!(zero_snap.positions["sweep"].total_cost_basis, dec!(0));
+            assert_eq!(
+                zero_snap.positions["sweep"].cost_basis_status,
+                Some(BasisStatus::Complete)
+            );
+
+            // Rows that explicitly stamp Some(BasisStatus::Unknown) for omitted cost
+            // basis receive default-unit-price inference.
             let mut explicit_unknown = Position::new("a".into(), "sweep".into(), "USD".into(), now);
             explicit_unknown.quantity = dec!(100);
             explicit_unknown.cost_basis_status = Some(BasisStatus::Unknown);
@@ -876,28 +903,5 @@ mod tests {
                 Some(BasisStatus::Complete)
             );
         }
-
-        // Legacy BrokerImported snapshots without recorded basis (status: None)
-        // continue to infer from defaultUnitPrice.
-        let mut broker_legacy = Position::new("a".into(), "sweep".into(), "USD".into(), now);
-        broker_legacy.quantity = dec!(100);
-        broker_legacy.cost_basis_status = None;
-        let mut broker_snap = AccountStateSnapshot {
-            currency: "USD".into(),
-            base_currency: Some("USD".into()),
-            source: SnapshotSource::BrokerImported,
-            positions: HashMap::from([("sweep".into(), broker_legacy)]),
-            ..Default::default()
-        };
-        assert!(apply_default_unit_price_basis_to_snapshot(
-            &mut broker_snap,
-            &assets
-        ));
-        assert_eq!(broker_snap.positions["sweep"].average_cost, dec!(1));
-        assert_eq!(broker_snap.positions["sweep"].total_cost_basis, dec!(100));
-        assert_eq!(
-            broker_snap.positions["sweep"].cost_basis_status,
-            Some(BasisStatus::Complete)
-        );
     }
 }
